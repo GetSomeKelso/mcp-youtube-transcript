@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 import rich_click as click
 from click.core import ParameterSource
 
-from mcp_youtube_transcript import server
+from mcp_youtube_transcript import DEFAULT_DESCRIPTION_LIMIT, MAX_DESCRIPTION_LIMIT, server
 from mcp_youtube_transcript.cache import MAX_CACHE_BYTES, MAX_TTL
 from mcp_youtube_transcript.net import RedactingFormatter
 
@@ -100,6 +100,14 @@ def _check_proxy_flag(ctx: click.Context, param: click.Parameter, value: str | N
     show_default=True,
     help="Estimated total memory budget across all cached entries, in bytes.",
 )
+@click.option(
+    "--description-limit",
+    type=click.IntRange(0, MAX_DESCRIPTION_LIMIT),
+    envvar="YTT_DESCRIPTION_LIMIT",
+    default=DEFAULT_DESCRIPTION_LIMIT,
+    show_default=True,
+    help="Maximum characters of a video description returned (truncation is reported). 0 omits descriptions.",
+)
 @click.version_option()
 def main(
     response_limit: int | None,
@@ -108,6 +116,7 @@ def main(
     ca_bundle: str | None,
     cache_ttl: float,
     cache_max_bytes: int,
+    description_limit: int,
 ) -> None:
     """YouTube Transcript MCP server.
 
@@ -135,5 +144,6 @@ def main(
         ca_bundle=ca_bundle,
         cache_ttl=cache_ttl,
         cache_max_bytes=cache_max_bytes,
+        description_limit=description_limit,
     ).run()
     logger.info("closed Youtube Transcript MCP server")
