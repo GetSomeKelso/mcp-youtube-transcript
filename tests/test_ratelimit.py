@@ -121,15 +121,6 @@ class CountingDlp:
         }
 
 
-@pytest.fixture(autouse=True)
-def _clear_caches() -> Iterator[None]:
-    for fn in (pkg._get_transcript_list, pkg._get_transcript_snippets, pkg._get_video_info):
-        fn.cache_clear()
-    yield
-    for fn in (pkg._get_transcript_list, pkg._get_transcript_snippets, pkg._get_video_info):
-        fn.cache_clear()
-
-
 def _ctx(dlp: CountingDlp, limiter: RateLimiter) -> tuple[MCPServer, Context[Any, Any]]:
     mcp = server()
     app = AppContext(ytt_api=None, dlp=dlp, limiter=limiter)  # type: ignore[arg-type]

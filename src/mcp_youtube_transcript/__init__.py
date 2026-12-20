@@ -8,15 +8,15 @@
 from __future__ import annotations
 
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 import os
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, time, timedelta
-from functools import lru_cache, partial
+from functools import partial
 from itertools import islice
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, TypeVar, cast
 
 import humanize
 import requests
@@ -37,6 +37,7 @@ from yt_dlp.extractor.youtube import YoutubeIE
 from yt_dlp.networking.exceptions import HTTPError as YtDlpHTTPError
 from yt_dlp.utils import DownloadError
 
+from .cache import DEFAULT_MAX_BYTES, DEFAULT_TTL, MAX_CACHE_BYTES, MAX_TTL, TTLBytesCache
 from .net import (
     MAX_ERROR_CHARS,
     YTDLP_SOCKET_TIMEOUT,
@@ -52,11 +53,46 @@ from .net import (
 from .validate import InvalidInputError, canonical_url, parse_video_id, validate_lang
 
 
+_PER_SNIPPET_OVERHEAD: Final = 128  # measured ~2x real memory for tiny snippets at 64
+_TRANSCRIPT_LIST_ESTIMATE: Final = 16 * 1024  # a TranscriptList keeps only small per-language metadata + URLs
+
+
+def _sizeof(value: object) -> int:
+    """Estimate a cached value's memory cost (all approximations).
+
+    - transcript snippets `(title, snippets)`: UTF-8 bytes of the title and each snippet's text, plus a fixed
+      overhead per snippet;
+    - `VideoInfo`: the length of its JSON serialisation;
+    - `TranscriptList`: a fixed estimate (it holds short per-language descriptors, not transcript text).
+    """
+    if isinstance(value, VideoInfo):
+        return len(value.model_dump_json().encode())
+    if isinstance(value, tuple):
+        title, snippets = value
+        return len(title.encode()) + sum(len(s.text.encode()) + _PER_SNIPPET_OVERHEAD for s in snippets)
+    return _TRANSCRIPT_LIST_ESTIMATE
+
+
+def new_cache(ttl: float = DEFAULT_TTL, max_bytes: int = DEFAULT_MAX_BYTES) -> TTLBytesCache[tuple[str, ...], Any]:
+    """One per-process cache; `max_bytes` and the 64-entry cap are totals across all three kinds of entry."""
+    return TTLBytesCache(sizeof=_sizeof, ttl=ttl, max_bytes=max_bytes)
+
+
+def _check_cache_options(ttl: float, max_bytes: int) -> None:
+    if not 0 <= ttl <= MAX_TTL:
+        raise ValueError(f"cache_ttl must be between 0 and {MAX_TTL:g} seconds (0 disables caching)")
+    if not 0 <= max_bytes <= MAX_CACHE_BYTES:
+        raise ValueError(f"cache_max_bytes must be between 0 and {MAX_CACHE_BYTES}")
+
+
 @dataclass(frozen=True)
 class AppContext:
     ytt_api: YouTubeTranscriptApi
     dlp: YoutubeDL
     limiter: RateLimiter = field(default_factory=RateLimiter)
+    # Keys are namespaced canonical ids -- ("list", id), ("info", id), ("snip", id, lang) -- never the AppContext or
+    # the raw URL. Errors are never stored.
+    cache: TTLBytesCache[tuple[str, ...], Any] = field(default_factory=new_cache)
 
 
 @asynccontextmanager
@@ -67,6 +103,8 @@ async def _app_lifespan(
     http_proxy: str | None = None,
     https_proxy: str | None = None,
     ca_bundle: str | None = None,
+    cache_ttl: float = DEFAULT_TTL,
+    cache_max_bytes: int = DEFAULT_MAX_BYTES,
 ) -> AsyncIterator[AppContext]:
     proxy_config: ProxyConfig | None = None
     ytdlp_params: dict[str, Any] = {
@@ -102,7 +140,7 @@ async def _app_lifespan(
             ytt_api = YouTubeTranscriptApi(http_client=http_client, proxy_config=proxy_config)
             harden_session(http_client)  # the library re-mounts plain adapters when it configures retries
             dlp.add_info_extractor(YoutubeIE())
-            yield AppContext(ytt_api=ytt_api, dlp=dlp)
+            yield AppContext(ytt_api=ytt_api, dlp=dlp, cache=new_cache(cache_ttl, cache_max_bytes))
     finally:
         if ca_bundle:
             if prior_cert_file is None:
@@ -245,8 +283,32 @@ def _upstream_error(ctx: AppContext, exc: Exception) -> ToolError:
     return ToolError(redact(str(exc))[:MAX_ERROR_CHARS])
 
 
-@lru_cache
+_V = TypeVar("_V")
+
+
+def _cached(cache: TTLBytesCache[tuple[str, ...], Any], key: tuple[str, ...], compute: Callable[[], _V]) -> _V:
+    """Return the live cached value for `key`, else compute and store it. Exceptions propagate uncached."""
+    hit = cache.get(key)
+    if hit is not None:
+        return cast(_V, hit)  # the namespaced key fixes the stored type
+    value = compute()
+    cache.put(key, value)
+    return value
+
+
 def _get_transcript_list(ctx: AppContext, video_id: str) -> TranscriptList:
+    return _cached(ctx.cache, ("list", video_id), lambda: _fetch_transcript_list(ctx, video_id))
+
+
+def _get_transcript_snippets(ctx: AppContext, video_id: str, lang: str) -> tuple[str, list[FetchedTranscriptSnippet]]:
+    return _cached(ctx.cache, ("snip", video_id, lang), lambda: _fetch_transcript_snippets(ctx, video_id, lang))
+
+
+def _get_video_info(ctx: AppContext, video_id: str) -> VideoInfo:
+    return _cached(ctx.cache, ("info", video_id), lambda: _fetch_video_info(ctx, video_id))
+
+
+def _fetch_transcript_list(ctx: AppContext, video_id: str) -> TranscriptList:
     _acquire(ctx)
     try:
         res = ctx.ytt_api.list(video_id)
@@ -256,8 +318,7 @@ def _get_transcript_list(ctx: AppContext, video_id: str) -> TranscriptList:
     return res
 
 
-@lru_cache
-def _get_transcript_snippets(ctx: AppContext, video_id: str, lang: str) -> tuple[str, list[FetchedTranscriptSnippet]]:
+def _fetch_transcript_snippets(ctx: AppContext, video_id: str, lang: str) -> tuple[str, list[FetchedTranscriptSnippet]]:
     if lang == "en":
         languages = ["en"]
     else:
@@ -274,8 +335,7 @@ def _get_transcript_snippets(ctx: AppContext, video_id: str, lang: str) -> tuple
     return info.title, transcripts.snippets
 
 
-@lru_cache
-def _get_video_info(ctx: AppContext, video_id: str) -> VideoInfo:
+def _fetch_video_info(ctx: AppContext, video_id: str) -> VideoInfo:
     _acquire(ctx)
     try:
         res = ctx.dlp.extract_info(canonical_url(video_id), download=False)
@@ -299,8 +359,11 @@ def server(
     http_proxy: str | None = None,
     https_proxy: str | None = None,
     ca_bundle: str | None = None,
+    cache_ttl: float = DEFAULT_TTL,
+    cache_max_bytes: int = DEFAULT_MAX_BYTES,
 ) -> MCPServer:
     """Initializes the MCP server."""
+    _check_cache_options(cache_ttl, cache_max_bytes)
     if ca_bundle and not Path(ca_bundle).is_file():
         raise ValueError(f"CA bundle not found: {ca_bundle}")
     mcp = MCPServer(
@@ -312,12 +375,14 @@ def server(
             http_proxy=http_proxy,
             https_proxy=https_proxy,
             ca_bundle=ca_bundle,
+            cache_ttl=cache_ttl,
+            cache_max_bytes=cache_max_bytes,
         ),
     )
 
     @mcp.tool()
     async def get_transcript(
-        ctx: Context[ServerSession, AppContext],
+        ctx: Context[AppContext, ServerSession],
         url: str = Field(description="The URL of the YouTube video"),
         lang: str = Field(description="The preferred language for the transcript", default="en"),
         next_cursor: int | None = Field(
@@ -346,7 +411,7 @@ def server(
 
     @mcp.tool()
     async def get_timed_transcript(
-        ctx: Context[ServerSession, AppContext],
+        ctx: Context[AppContext, ServerSession],
         url: str = Field(description="The URL of the YouTube video"),
         lang: str = Field(description="The preferred language for the transcript", default="en"),
         next_cursor: int | None = Field(
@@ -378,7 +443,7 @@ def server(
 
     @mcp.tool()
     def get_video_info(
-        ctx: Context[ServerSession, AppContext],
+        ctx: Context[AppContext, ServerSession],
         url: str = Field(description="The URL of the YouTube video"),
     ) -> VideoInfo:
         """Retrieves the video information."""
@@ -386,7 +451,7 @@ def server(
 
     @mcp.tool()
     def get_available_languages(
-        ctx: Context[ServerSession, AppContext],
+        ctx: Context[AppContext, ServerSession],
         url: str = Field(description="The URL of the YouTube video"),
     ) -> list[str]:
         """Retrieves the available languages for the video."""

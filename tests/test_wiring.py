@@ -17,7 +17,6 @@ import pytest
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-import mcp_youtube_transcript as pkg
 from mcp_youtube_transcript import AppContext, server
 
 VID = "dQw4w9WgXcQ"
@@ -67,15 +66,6 @@ class FakeYtt:
     def list(self, video_id: str) -> FakeTranscriptList:
         self.ids.append(video_id)
         return FakeTranscriptList()
-
-
-@pytest.fixture(autouse=True)
-def _clear_caches() -> Iterator[None]:
-    for fn in (pkg._get_transcript_list, pkg._get_transcript_snippets, pkg._get_video_info):
-        fn.cache_clear()
-    yield
-    for fn in (pkg._get_transcript_list, pkg._get_transcript_snippets, pkg._get_video_info):
-        fn.cache_clear()
 
 
 @pytest.fixture

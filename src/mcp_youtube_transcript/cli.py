@@ -6,6 +6,7 @@
 #
 #  http://opensource.org/licenses/mit-license.php
 import logging
+import math
 import os
 from typing import Any
 from urllib.parse import urlsplit
@@ -14,6 +15,7 @@ import rich_click as click
 from click.core import ParameterSource
 
 from mcp_youtube_transcript import server
+from mcp_youtube_transcript.cache import MAX_CACHE_BYTES, MAX_TTL
 from mcp_youtube_transcript.net import RedactingFormatter
 
 
@@ -33,6 +35,12 @@ def _removed_flag(flag: str, env_var: str | None) -> Any:
 def _has_userinfo(url: str) -> bool:
     parts = urlsplit(url)
     return parts.username is not None or parts.password is not None or "@" in parts.netloc
+
+
+def _finite(_ctx: click.Context, _param: click.Parameter, value: float) -> float:
+    if not math.isfinite(value):
+        raise click.BadParameter("must be a finite number")
+    return value
 
 
 def _check_proxy_flag(ctx: click.Context, param: click.Parameter, value: str | None) -> str | None:
@@ -75,12 +83,31 @@ def _check_proxy_flag(ctx: click.Context, param: click.Parameter, value: str | N
     type=click.Path(exists=True, dir_okay=False, readable=True),
     help="PEM file of extra trusted CAs (e.g. a corporate TLS-inspecting proxy). TLS verification always stays on.",
 )
+@click.option(
+    "--cache-ttl",
+    type=click.FloatRange(0, MAX_TTL),
+    callback=_finite,
+    envvar="YTT_CACHE_TTL",
+    default=600.0,
+    show_default=True,
+    help="Seconds a fetched transcript/info stays cached. 0 disables caching.",
+)
+@click.option(
+    "--cache-max-bytes",
+    type=click.IntRange(0, MAX_CACHE_BYTES),
+    envvar="YTT_CACHE_MAX_BYTES",
+    default=8 * 1024 * 1024,
+    show_default=True,
+    help="Estimated total memory budget across all cached entries, in bytes.",
+)
 @click.version_option()
 def main(
     response_limit: int | None,
     http_proxy: str | None,
     https_proxy: str | None,
     ca_bundle: str | None,
+    cache_ttl: float,
+    cache_max_bytes: int,
 ) -> None:
     """YouTube Transcript MCP server.
 
@@ -106,5 +133,7 @@ def main(
         http_proxy=http_proxy,
         https_proxy=https_proxy,
         ca_bundle=ca_bundle,
+        cache_ttl=cache_ttl,
+        cache_max_bytes=cache_max_bytes,
     ).run()
     logger.info("closed Youtube Transcript MCP server")

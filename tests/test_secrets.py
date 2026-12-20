@@ -23,7 +23,6 @@ from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
 from yt_dlp.utils import DownloadError
 
-import mcp_youtube_transcript as pkg
 from mcp_youtube_transcript import AppContext, cli, server
 from mcp_youtube_transcript.net import (
     RedactingFormatter,
@@ -40,12 +39,8 @@ PW = "p@ss:word"
 @pytest.fixture(autouse=True)
 def _isolation() -> Iterator[None]:
     clear_secrets()
-    for fn in (pkg._get_transcript_list, pkg._get_transcript_snippets, pkg._get_video_info):
-        fn.cache_clear()
     yield
     clear_secrets()
-    for fn in (pkg._get_transcript_list, pkg._get_transcript_snippets, pkg._get_video_info):
-        fn.cache_clear()
 
 
 # --- redact ---------------------------------------------------------------------------------------
