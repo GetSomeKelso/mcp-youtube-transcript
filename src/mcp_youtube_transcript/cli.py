@@ -6,10 +6,42 @@
 #
 #  http://opensource.org/licenses/mit-license.php
 import logging
+import os
+from typing import Any
+from urllib.parse import urlsplit
 
 import rich_click as click
+from click.core import ParameterSource
 
 from mcp_youtube_transcript import server
+from mcp_youtube_transcript.net import RedactingFormatter
+
+
+def _removed_flag(flag: str, env_var: str | None) -> Any:
+    def callback(_ctx: click.Context, _param: click.Parameter, value: str | None) -> None:
+        if value is None:
+            return
+        if env_var is None:
+            raise click.UsageError("ScrapingAnt removed: it required disabling TLS verification.")
+        raise click.UsageError(f"{flag} was removed because command-line secrets leak; use env var {env_var}.")
+
+    return click.option(
+        flag, hidden=True, expose_value=False, is_eager=True, default=None, metavar="SECRET", callback=callback
+    )
+
+
+def _has_userinfo(url: str) -> bool:
+    parts = urlsplit(url)
+    return parts.username is not None or parts.password is not None or "@" in parts.netloc
+
+
+def _check_proxy_flag(ctx: click.Context, param: click.Parameter, value: str | None) -> str | None:
+    """Proxy URLs carrying credentials may only come from the environment, never argv."""
+    if value and param.name and ctx.get_parameter_source(param.name) == ParameterSource.COMMANDLINE:
+        if _has_userinfo(value):
+            env = str(param.envvar)
+            raise click.UsageError(f"{param.opts[0]} must not contain credentials; use env var {env} instead.")
+    return value
 
 
 @click.command()
@@ -19,47 +51,60 @@ from mcp_youtube_transcript import server
     help="Maximum number of characters each response contains. Set a negative value to disable pagination.",
     default=50000,
 )
+@_removed_flag("--webshare-proxy-username", "WEBSHARE_PROXY_USERNAME")
+@_removed_flag("--webshare-proxy-password", "WEBSHARE_PROXY_PASSWORD")
+@_removed_flag("--scrapingant-api-token", None)
 @click.option(
-    "--webshare-proxy-username",
-    metavar="NAME",
-    envvar="WEBSHARE_PROXY_USERNAME",
-    help="Webshare proxy service username.",
+    "--http-proxy",
+    metavar="URL",
+    envvar="HTTP_PROXY",
+    callback=_check_proxy_flag,
+    help="HTTP proxy server URL (credentials only via the HTTP_PROXY env var).",
 )
 @click.option(
-    "--webshare-proxy-password",
-    metavar="PASSWORD",
-    envvar="WEBSHARE_PROXY_PASSWORD",
-    help="Webshare proxy service password.",
+    "--https-proxy",
+    metavar="URL",
+    envvar="HTTPS_PROXY",
+    callback=_check_proxy_flag,
+    help="HTTPS proxy server URL (credentials only via the HTTPS_PROXY env var).",
 )
 @click.option(
-    "--scrapingant-api-token",
-    metavar="TOKEN",
-    envvar="SCRAPINGANT_API_TOKEN",
-    help="ScrapingAnt API token",
+    "--ca-bundle",
+    metavar="PATH",
+    envvar="YTT_CA_BUNDLE",
+    type=click.Path(exists=True, dir_okay=False, readable=True),
+    help="PEM file of extra trusted CAs (e.g. a corporate TLS-inspecting proxy). TLS verification always stays on.",
 )
-@click.option("--http-proxy", metavar="URL", envvar="HTTP_PROXY", help="HTTP proxy server URL.")
-@click.option("--https-proxy", metavar="URL", envvar="HTTPS_PROXY", help="HTTPS proxy server URL.")
 @click.version_option()
 def main(
     response_limit: int | None,
-    webshare_proxy_username: str | None,
-    webshare_proxy_password: str | None,
-    scrapingant_api_token: str | None,
     http_proxy: str | None,
     https_proxy: str | None,
+    ca_bundle: str | None,
 ) -> None:
-    """YouTube Transcript MCP server."""
+    """YouTube Transcript MCP server.
+
+    Webshare credentials are read only from the WEBSHARE_PROXY_USERNAME and WEBSHARE_PROXY_PASSWORD
+    environment variables.
+    """
+
+    if os.environ.get("SCRAPINGANT_API_TOKEN"):
+        raise click.UsageError(
+            "ScrapingAnt removed: it required disabling TLS verification. Unset SCRAPINGANT_API_TOKEN."
+        )
 
     logging.basicConfig(level=logging.INFO)
+    for handler in logging.getLogger().handlers:
+        handler.setFormatter(RedactingFormatter(logging.BASIC_FORMAT))
     logger = logging.getLogger(__name__)
 
     logger.info("starting Youtube Transcript MCP server")
     server(
         response_limit,
-        webshare_proxy_username=webshare_proxy_username,
-        webshare_proxy_password=webshare_proxy_password,
-        scrapingant_api_token=scrapingant_api_token,
+        webshare_proxy_username=os.environ.get("WEBSHARE_PROXY_USERNAME"),
+        webshare_proxy_password=os.environ.get("WEBSHARE_PROXY_PASSWORD"),
         http_proxy=http_proxy,
         https_proxy=https_proxy,
+        ca_bundle=ca_bundle,
     ).run()
     logger.info("closed Youtube Transcript MCP server")

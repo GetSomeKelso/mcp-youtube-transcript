@@ -7,12 +7,15 @@
 #  http://opensource.org/licenses/mit-license.php
 from __future__ import annotations
 
+import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+import os
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, time, timedelta
 from functools import lru_cache, partial
 from itertools import islice
+from pathlib import Path
 from typing import Any, Final
 
 import humanize
@@ -23,26 +26,37 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import AwareDatetime, BaseModel, Field
 from youtube_transcript_api import (
     FetchedTranscriptSnippet,
+    RequestBlocked,
     TranscriptList,
     YouTubeTranscriptApi,
     YouTubeTranscriptApiException,
 )
-from youtube_transcript_api.proxies import GenericProxyConfig, ProxyConfig, WebshareProxyConfig
+from youtube_transcript_api.proxies import GenericProxyConfig, ProxyConfig
 from yt_dlp import YoutubeDL
 from yt_dlp.extractor.youtube import YoutubeIE
+from yt_dlp.networking.exceptions import HTTPError as YtDlpHTTPError
 from yt_dlp.utils import DownloadError
 
-from .validate import InvalidInputError, canonical_url, parse_video_id, validate_lang
-
-SCRAPINGANT_PROXY_URL = (
-    "https://scrapingant&browser=false&forward_headers=true&proxy_type=residential:{api_token}@proxy.scrapingant.com"
+from .net import (
+    MAX_ERROR_CHARS,
+    YTDLP_SOCKET_TIMEOUT,
+    RateLimitedError,
+    RateLimiter,
+    SafeWebshareProxyConfig,
+    build_session,
+    harden_session,
+    redact,
+    register_secret,
+    register_url_secrets,
 )
+from .validate import InvalidInputError, canonical_url, parse_video_id, validate_lang
 
 
 @dataclass(frozen=True)
 class AppContext:
     ytt_api: YouTubeTranscriptApi
     dlp: YoutubeDL
+    limiter: RateLimiter = field(default_factory=RateLimiter)
 
 
 @asynccontextmanager
@@ -50,9 +64,9 @@ async def _app_lifespan(
     _server: MCPServer,
     webshare_proxy_username: str | None = None,
     webshare_proxy_password: str | None = None,
-    scrapingant_api_token: str | None = None,
     http_proxy: str | None = None,
     https_proxy: str | None = None,
+    ca_bundle: str | None = None,
 ) -> AsyncIterator[AppContext]:
     proxy_config: ProxyConfig | None = None
     ytdlp_params: dict[str, Any] = {
@@ -60,6 +74,7 @@ async def _app_lifespan(
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
+        "socket_timeout": YTDLP_SOCKET_TIMEOUT,
         "extractor_args": {
             "youtube": {
                 "player_client": ["visionos"],
@@ -67,22 +82,33 @@ async def _app_lifespan(
             },
         },
     }
+    register_secret(webshare_proxy_password)
+    register_url_secrets(http_proxy)
+    register_url_secrets(https_proxy)
     if webshare_proxy_username and webshare_proxy_password:
-        proxy_config = WebshareProxyConfig(webshare_proxy_username, webshare_proxy_password)
-    elif scrapingant_api_token:
-        proxy_config = GenericProxyConfig(https_url=SCRAPINGANT_PROXY_URL.format(api_token=scrapingant_api_token))
-        ytdlp_params["nocheckcertificate"] = True
+        proxy_config = SafeWebshareProxyConfig(webshare_proxy_username, webshare_proxy_password)
     elif http_proxy or https_proxy:
         proxy_config = GenericProxyConfig(http_proxy, https_proxy)
     ytdlp_params.update(_proxy_config_to_ytdlp_params(proxy_config))
 
-    with requests.Session() as http_client, YoutubeDL(params=ytdlp_params, auto_init=False) as dlp:
-        if scrapingant_api_token:
-            http_client.verify = False
-
-        ytt_api = YouTubeTranscriptApi(http_client=http_client, proxy_config=proxy_config)
-        dlp.add_info_extractor(YoutubeIE())
-        yield AppContext(ytt_api=ytt_api, dlp=dlp)
+    # yt-dlp has no CA-bundle option: with `no-certifi` it loads the OS/OpenSSL default store, which honors
+    # SSL_CERT_FILE (additively on Windows). Verification itself stays on.
+    prior_cert_file = os.environ.get("SSL_CERT_FILE")
+    if ca_bundle:
+        os.environ["SSL_CERT_FILE"] = ca_bundle
+        ytdlp_params["compat_opts"] = ["no-certifi"]
+    try:
+        with build_session(ca_bundle) as http_client, YoutubeDL(params=ytdlp_params, auto_init=False) as dlp:
+            ytt_api = YouTubeTranscriptApi(http_client=http_client, proxy_config=proxy_config)
+            harden_session(http_client)  # the library re-mounts plain adapters when it configures retries
+            dlp.add_info_extractor(YoutubeIE())
+            yield AppContext(ytt_api=ytt_api, dlp=dlp)
+    finally:
+        if ca_bundle:
+            if prior_cert_file is None:
+                os.environ.pop("SSL_CERT_FILE", None)
+            else:
+                os.environ["SSL_CERT_FILE"] = prior_cert_file
 
 
 class Transcript(BaseModel):
@@ -181,9 +207,53 @@ def _checked_lang(lang: str) -> str:
         raise ToolError(str(exc)) from exc
 
 
+def _acquire(ctx: AppContext) -> None:
+    try:
+        ctx.limiter.acquire()
+    except RateLimitedError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+_HTTP_429_RE: Final = re.compile(r"\bHTTP Error 429\b")
+
+
+def _is_rate_limited(exc: BaseException) -> bool:
+    """Structural 429 detection (never a bare substring match: video ids may contain "429")."""
+    if isinstance(exc, RequestBlocked):  # includes IpBlocked, which the library raises on HTTP 429
+        return True
+    seen: set[int] = set()
+    pending: list[BaseException | None] = [exc]
+    while pending:
+        cur = pending.pop()
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, YtDlpHTTPError) and cur.status == 429:
+            return True
+        if isinstance(cur, requests.HTTPError) and cur.response is not None and cur.response.status_code == 429:
+            return True
+        if isinstance(cur, DownloadError) and cur.exc_info:
+            pending.append(cur.exc_info[1])
+        pending.extend((cur.__cause__, cur.__context__))
+    return bool(_HTTP_429_RE.search(str(exc)))
+
+
+def _upstream_error(ctx: AppContext, exc: Exception) -> ToolError:
+    """Convert an upstream failure into a redacted, truncated ToolError; back off on 429/blocks."""
+    if _is_rate_limited(exc):
+        ctx.limiter.penalize()
+    return ToolError(redact(str(exc))[:MAX_ERROR_CHARS])
+
+
 @lru_cache
 def _get_transcript_list(ctx: AppContext, video_id: str) -> TranscriptList:
-    return ctx.ytt_api.list(video_id)
+    _acquire(ctx)
+    try:
+        res = ctx.ytt_api.list(video_id)
+    except (YouTubeTranscriptApiException, requests.RequestException) as exc:
+        raise _upstream_error(ctx, exc) from None
+    ctx.limiter.succeeded()
+    return res
 
 
 @lru_cache
@@ -194,19 +264,24 @@ def _get_transcript_snippets(ctx: AppContext, video_id: str, lang: str) -> tuple
         languages = [lang, "en"]
 
     info = _get_video_info(ctx, video_id)
+    transcript_list = _get_transcript_list(ctx, video_id)
+    _acquire(ctx)
     try:
-        transcripts = _get_transcript_list(ctx, video_id).find_transcript(languages).fetch()
-    except YouTubeTranscriptApiException as exc:
-        raise ToolError(str(exc)) from exc
+        transcripts = transcript_list.find_transcript(languages).fetch()
+    except (YouTubeTranscriptApiException, requests.RequestException) as exc:
+        raise _upstream_error(ctx, exc) from None
+    ctx.limiter.succeeded()
     return info.title, transcripts.snippets
 
 
 @lru_cache
 def _get_video_info(ctx: AppContext, video_id: str) -> VideoInfo:
+    _acquire(ctx)
     try:
         res = ctx.dlp.extract_info(canonical_url(video_id), download=False)
-    except DownloadError as exc:
-        raise ToolError(str(exc)) from exc
+    except (DownloadError, requests.RequestException) as exc:
+        raise _upstream_error(ctx, exc) from None
+    ctx.limiter.succeeded()
     upload_date, duration = _parse_time_info(res["upload_date"], int(res["timestamp"] or 0), res["duration"] or 0)
     return VideoInfo(
         title=res["title"] or "",
@@ -221,20 +296,22 @@ def server(
     response_limit: int | None = None,
     webshare_proxy_username: str | None = None,
     webshare_proxy_password: str | None = None,
-    scrapingant_api_token: str | None = None,
     http_proxy: str | None = None,
     https_proxy: str | None = None,
+    ca_bundle: str | None = None,
 ) -> MCPServer:
     """Initializes the MCP server."""
+    if ca_bundle and not Path(ca_bundle).is_file():
+        raise ValueError(f"CA bundle not found: {ca_bundle}")
     mcp = MCPServer(
         "YouTube Transcript",
         lifespan=partial(
             _app_lifespan,
             webshare_proxy_username=webshare_proxy_username,
             webshare_proxy_password=webshare_proxy_password,
-            scrapingant_api_token=scrapingant_api_token,
             http_proxy=http_proxy,
             https_proxy=https_proxy,
+            ca_bundle=ca_bundle,
         ),
     )
 

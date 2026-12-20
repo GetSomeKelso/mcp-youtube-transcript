@@ -10,7 +10,9 @@ from typing import Any, TypeGuard
 import pytest
 from youtube_transcript_api.proxies import GenericProxyConfig, WebshareProxyConfig
 
-from mcp_youtube_transcript import SCRAPINGANT_PROXY_URL, AppContext, server
+from click.testing import CliRunner
+
+from mcp_youtube_transcript import AppContext, cli, server
 
 
 def is_webshare_proxy_config(obj: Any) -> TypeGuard[WebshareProxyConfig]:
@@ -89,23 +91,20 @@ async def test_new_server_with_only_webshare_proxy_password() -> None:
         assert not app_ctx.dlp.params.get("nocheckcertificate")
 
 
-@pytest.mark.anyio
-async def test_new_server_with_scrapingant_api_token() -> None:
-    scrapingant_api_token = "abcdefg"
-    proxy_url = SCRAPINGANT_PROXY_URL.format(api_token=scrapingant_api_token)
+def test_scrapingant_env_token_is_a_startup_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """D1: ScrapingAnt removed (it required disabling TLS verification)."""
+    started: list[bool] = []
+    monkeypatch.setattr(cli, "server", lambda *a, **k: started.append(True))
+    res = CliRunner().invoke(cli.main, [], env={"SCRAPINGANT_API_TOKEN": "abcdefg"})
+    assert res.exit_code != 0
+    assert not started
+    assert "ScrapingAnt removed" in " ".join(res.output.split())
+    assert "abcdefg" not in res.output
 
-    mcp = server(
-        scrapingant_api_token=scrapingant_api_token,
-    )
 
-    app_ctx: AppContext
-    async with mcp.settings.lifespan(mcp) as app_ctx:  # type: ignore
-        assert is_generic_proxy_config(app_ctx.ytt_api._fetcher._proxy_config)
-        assert not app_ctx.ytt_api._fetcher._http_client.verify
-        assert app_ctx.ytt_api._fetcher._proxy_config.https_url == proxy_url
-        assert app_ctx.ytt_api._fetcher._proxy_config.http_url is None
-        assert app_ctx.dlp.params.get("proxy") == proxy_url
-        assert app_ctx.dlp.params.get("nocheckcertificate")
+def test_server_no_longer_accepts_scrapingant_token() -> None:
+    with pytest.raises(TypeError):
+        server(scrapingant_api_token="abcdefg")  # type: ignore[call-arg]
 
 
 @pytest.mark.anyio

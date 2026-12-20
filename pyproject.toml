@@ -35,6 +35,7 @@ scripts.mcp-youtube-transcript = "mcp_youtube_transcript.cli:main"
 [dependency-groups]
 dev = [
     "bump-my-version>=1.1.1",
+    "cryptography>=51.0.1",
     "hypothesis>=6.177.1",
     "pre-commit>=4.1",
     "pre-commit-uv>=4.1.4",
