@@ -14,7 +14,6 @@ from datetime import UTC, datetime, time, timedelta
 from functools import lru_cache, partial
 from itertools import islice
 from typing import Any, Final
-from urllib.parse import parse_qs, urlparse
 
 import humanize
 import requests
@@ -32,6 +31,8 @@ from youtube_transcript_api.proxies import GenericProxyConfig, ProxyConfig, Webs
 from yt_dlp import YoutubeDL
 from yt_dlp.extractor.youtube import YoutubeIE
 from yt_dlp.utils import DownloadError
+
+from .validate import InvalidInputError, canonical_url, parse_video_id, validate_lang
 
 SCRAPINGANT_PROXY_URL = (
     "https://scrapingant&browser=false&forward_headers=true&proxy_type=residential:{api_token}@proxy.scrapingant.com"
@@ -165,17 +166,19 @@ def _proxy_config_to_ytdlp_params(proxy_config: ProxyConfig | None) -> dict[str,
     return {}
 
 
-def _parse_video_id(url: str) -> str:
-    parsed_url = urlparse(url)
-    if parsed_url.hostname == "youtu.be":
-        return parsed_url.path.lstrip("/")
-    elif parsed_url.path.startswith(("/shorts/", "/embed/", "/live/")):
-        return parsed_url.path.split("/")[2]
-    else:
-        q = parse_qs(parsed_url.query).get("v")
-        if q is None:
-            raise ValueError(f"couldn't find a video ID from the provided URL: {url}.")
-        return q[0]
+def _checked_id(url: str) -> str:
+    """Validate `url` at the tool boundary, converting failures to ToolError."""
+    try:
+        return parse_video_id(url)
+    except InvalidInputError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def _checked_lang(lang: str) -> str:
+    try:
+        return validate_lang(lang)
+    except InvalidInputError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 @lru_cache
@@ -184,24 +187,24 @@ def _get_transcript_list(ctx: AppContext, video_id: str) -> TranscriptList:
 
 
 @lru_cache
-def _get_transcript_snippets(ctx: AppContext, video_url: str, lang: str) -> tuple[str, list[FetchedTranscriptSnippet]]:
+def _get_transcript_snippets(ctx: AppContext, video_id: str, lang: str) -> tuple[str, list[FetchedTranscriptSnippet]]:
     if lang == "en":
         languages = ["en"]
     else:
         languages = [lang, "en"]
 
-    info = _get_video_info(ctx, video_url)
+    info = _get_video_info(ctx, video_id)
     try:
-        transcripts = _get_transcript_list(ctx, _parse_video_id(video_url)).find_transcript(languages).fetch()
+        transcripts = _get_transcript_list(ctx, video_id).find_transcript(languages).fetch()
     except YouTubeTranscriptApiException as exc:
         raise ToolError(str(exc)) from exc
     return info.title, transcripts.snippets
 
 
 @lru_cache
-def _get_video_info(ctx: AppContext, video_url: str) -> VideoInfo:
+def _get_video_info(ctx: AppContext, video_id: str) -> VideoInfo:
     try:
-        res = ctx.dlp.extract_info(video_url, download=False)
+        res = ctx.dlp.extract_info(canonical_url(video_id), download=False)
     except DownloadError as exc:
         raise ToolError(str(exc)) from exc
     upload_date, duration = _parse_time_info(res["upload_date"], int(res["timestamp"] or 0), res["duration"] or 0)
@@ -240,11 +243,15 @@ def server(
         ctx: Context[ServerSession, AppContext],
         url: str = Field(description="The URL of the YouTube video"),
         lang: str = Field(description="The preferred language for the transcript", default="en"),
-        next_cursor: int | None = Field(description="Cursor to retrieve the next page of the transcript", default=None),
+        next_cursor: int | None = Field(
+            description="Cursor to retrieve the next page of the transcript", default=None, ge=0
+        ),
     ) -> Transcript:
         """Retrieves the transcript of a YouTube video."""
 
-        title, snippets = _get_transcript_snippets(ctx.request_context.lifespan_context, url, lang)
+        title, snippets = _get_transcript_snippets(
+            ctx.request_context.lifespan_context, _checked_id(url), _checked_lang(lang)
+        )
         transcripts = (item.text for item in snippets)
 
         if response_limit is None or response_limit <= 0:
@@ -265,11 +272,15 @@ def server(
         ctx: Context[ServerSession, AppContext],
         url: str = Field(description="The URL of the YouTube video"),
         lang: str = Field(description="The preferred language for the transcript", default="en"),
-        next_cursor: int | None = Field(description="Cursor to retrieve the next page of the transcript", default=None),
+        next_cursor: int | None = Field(
+            description="Cursor to retrieve the next page of the transcript", default=None, ge=0
+        ),
     ) -> TimedTranscript:
         """Retrieves the transcript of a YouTube video with timestamps."""
 
-        title, snippets = _get_transcript_snippets(ctx.request_context.lifespan_context, url, lang)
+        title, snippets = _get_transcript_snippets(
+            ctx.request_context.lifespan_context, _checked_id(url), _checked_lang(lang)
+        )
 
         if response_limit is None or response_limit <= 0:
             return TimedTranscript(
@@ -294,7 +305,7 @@ def server(
         url: str = Field(description="The URL of the YouTube video"),
     ) -> VideoInfo:
         """Retrieves the video information."""
-        return _get_video_info(ctx.request_context.lifespan_context, url)
+        return _get_video_info(ctx.request_context.lifespan_context, _checked_id(url))
 
     @mcp.tool()
     def get_available_languages(
@@ -302,7 +313,7 @@ def server(
         url: str = Field(description="The URL of the YouTube video"),
     ) -> list[str]:
         """Retrieves the available languages for the video."""
-        return [str(t) for t in _get_transcript_list(ctx.request_context.lifespan_context, _parse_video_id(url))]
+        return [str(t) for t in _get_transcript_list(ctx.request_context.lifespan_context, _checked_id(url))]
 
     return mcp
 
