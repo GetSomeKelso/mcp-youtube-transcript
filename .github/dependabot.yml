@@ -1,0 +1,20 @@
+version: 2
+updates:
+  # Dependabot allows one update config per ecosystem+directory, so yt-dlp cannot get its own
+  # daily schedule alongside a weekly one; it gets a dedicated group (own PR) on the weekly run.
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      yt-dlp:
+        patterns:
+          - yt-dlp
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly

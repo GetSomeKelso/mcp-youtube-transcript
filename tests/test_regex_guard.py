@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
@@ -87,6 +88,6 @@ def test_error_message_is_sanitized_and_bounded() -> None:
 def test_nfa_module_does_not_use_re() -> None:
     import mcp_youtube_transcript.nfa as nfa_mod
 
-    src = open(nfa_mod.__file__, encoding="utf-8").read()
+    src = Path(nfa_mod.__file__).read_text(encoding="utf-8")
     assert "import re" not in src and "re._parser" not in src and "sre_parse" not in src
     assert compile_pattern("a").search("A")

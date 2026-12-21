@@ -46,10 +46,14 @@ def _finite(_ctx: click.Context, _param: click.Parameter, value: float) -> float
 
 def _check_proxy_flag(ctx: click.Context, param: click.Parameter, value: str | None) -> str | None:
     """Proxy URLs carrying credentials may only come from the environment, never argv."""
-    if value and param.name and ctx.get_parameter_source(param.name) == ParameterSource.COMMANDLINE:
-        if _has_userinfo(value):
-            env = str(param.envvar)
-            raise click.UsageError(f"{param.opts[0]} must not contain credentials; use env var {env} instead.")
+    if (
+        value
+        and param.name
+        and ctx.get_parameter_source(param.name) == ParameterSource.COMMANDLINE
+        and _has_userinfo(value)
+    ):
+        env = str(param.envvar)
+        raise click.UsageError(f"{param.opts[0]} must not contain credentials; use env var {env} instead.")
     return value
 
 

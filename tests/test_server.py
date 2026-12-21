@@ -8,9 +8,8 @@
 from typing import Any, TypeGuard
 
 import pytest
-from youtube_transcript_api.proxies import GenericProxyConfig, WebshareProxyConfig
-
 from click.testing import CliRunner
+from youtube_transcript_api.proxies import GenericProxyConfig, WebshareProxyConfig
 
 from mcp_youtube_transcript import AppContext, cli, server
 

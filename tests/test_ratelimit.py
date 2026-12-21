@@ -17,9 +17,9 @@ from typing import Any
 import pytest
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from yt_dlp.utils import DownloadError
 from youtube_transcript_api import IpBlocked, RequestBlocked, TranscriptsDisabled, VideoUnavailable
 from yt_dlp.networking.exceptions import HTTPError
+from yt_dlp.utils import DownloadError
 
 import mcp_youtube_transcript as pkg
 from mcp_youtube_transcript import AppContext, server

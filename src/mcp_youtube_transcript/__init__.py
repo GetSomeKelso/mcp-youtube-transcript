@@ -7,17 +7,18 @@
 #  http://opensource.org/licenses/mit-license.php
 from __future__ import annotations
 
+import math
+import os
 import re
-from time import monotonic
 import unicodedata
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-import os
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, time, timedelta
 from functools import partial
 from itertools import islice
 from pathlib import Path
+from time import monotonic
 from typing import Annotated, Any, Final, TypeVar, cast
 
 import humanize
@@ -43,7 +44,6 @@ from yt_dlp.utils import DownloadError
 from .audit import DEFAULT_MAX_BYTES as AUDIT_DEFAULT_MAX_BYTES
 from .audit import AuditLogger, audited, check_max_bytes
 from .cache import DEFAULT_MAX_BYTES, DEFAULT_TTL, MAX_CACHE_BYTES, MAX_TTL, TTLBytesCache
-from .nfa import compile_pattern
 from .net import (
     MAX_ERROR_CHARS,
     YTDLP_SOCKET_TIMEOUT,
@@ -56,6 +56,7 @@ from .net import (
     register_secret,
     register_url_secrets,
 )
+from .nfa import compile_pattern
 from .untrusted import (
     NOTICE,
     Chapter,
@@ -66,11 +67,11 @@ from .untrusted import (
     Source,
     Track,
     VideoFacts,
-    sanitize,
     build_envelope,
     collapse_newlines,
     make_provenance,
     render,
+    sanitize,
 )
 from .validate import InvalidInputError, canonical_url, parse_video_id, validate_lang
 
@@ -405,7 +406,7 @@ def _int_or_none(value: object) -> int | None:
 
 
 def _number(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, int | float) or value != value or abs(value) > 1e9:
+    if isinstance(value, bool) or not isinstance(value, int | float) or abs(value) > 1e9 or math.isnan(value):
         return None
     return float(value)
 

@@ -36,10 +36,10 @@ import re
 import stat
 import threading
 import weakref
+from collections.abc import Callable
 from datetime import UTC, datetime
 from time import monotonic
 from typing import Any, Final, TypeVar, cast
-from collections.abc import Callable
 
 from .validate import InvalidInputError, parse_video_id, validate_lang
 
@@ -224,7 +224,7 @@ def audited(audit: AuditLogger | None, rejected: tuple[type[BaseException], ...]
             finally:
                 try:
                     audit.record(build_record(tool, kwargs, result, error, int((monotonic() - start) * 1000), rejected))
-                except Exception as exc:  # auditing must never break a tool response
+                except Exception as exc:  # noqa: BLE001 -- auditing must never break a tool response
                     audit.warn_once(f"record failed ({type(exc).__name__})")
 
         return cast(_F, wrapper)

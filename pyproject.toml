@@ -39,29 +39,23 @@ dev = [
     "cryptography>=51.0.1",
     "cyclonedx-bom==9.0.2",
     "hypothesis>=6.177.1",
-    "mypy==2.5.0",
+    "mypy==2.5",
     "pip-audit==2.10.1",
     "pre-commit>=4.1",
     "pre-commit-uv>=4.1.4",
     "pytest>=8.3.5",
     "pytest-mock>=3.14",
     "pytest-recording>=0.13.4",
+    "pytest-socket==0.8.1",
+    "ruff==0.17.6",
     "types-requests>=2.32.0.20250306",
 ]
 
 [tool.ruff]
 target-version = "py311"
 line-length = 120
-
-[tool.ruff.lint.per-file-ignores]
 # dev scripts invoke pinned tools (uv, npx) with fixed argument lists; no untrusted input.
-"scripts/*" = [ "S603" ]
-
-[tool.pytest.ini_options]
-addopts = "-m 'not live'"
-markers = [
-    "live: network/cassette tests against a real server subprocess (deselected by default; run with -m live)",
-]
+lint.per-file-ignores."scripts/*" = [ "S603" ]
 
 [tool.pyproject-fmt]
 indent = 4
@@ -73,6 +67,12 @@ warn_unused_configs = true
 overrides = [ { module = [
         "yt_dlp.*",
     ], ignore_missing_imports = true } ]
+
+[tool.pytest]
+ini_options.addopts = "-m 'not live'"
+ini_options.markers = [
+    "live: network/cassette tests against a real server subprocess (deselected by default; run with -m live)",
+]
 
 [tool.bumpversion]
 current_version = "0.8.5"

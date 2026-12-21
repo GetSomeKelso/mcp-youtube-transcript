@@ -23,9 +23,9 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from requests.adapters import HTTPAdapter
 from urllib3.response import HTTPResponse
-from yt_dlp.networking._helper import make_ssl_context
 from youtube_transcript_api import YouTubeTranscriptApi
 from youtube_transcript_api.proxies import WebshareProxyConfig
+from yt_dlp.networking._helper import make_ssl_context
 
 from mcp_youtube_transcript import server
 from mcp_youtube_transcript.net import (

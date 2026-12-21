@@ -12,7 +12,6 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-RUFF = "ruff@0.17.6"  # same version as .pre-commit-config.yaml
 
 
 def run(*cmd: str) -> int:
@@ -35,10 +34,10 @@ def main() -> int:
         if export.returncode != 0:
             return export.returncode
         steps = [
-            (uv, "tool", "run", RUFF, "check", "."),
-            (uv, "tool", "run", RUFF, "format", "--check", "."),
+            (uv, "run", "--frozen", "ruff", "check", "."),
+            (uv, "run", "--frozen", "ruff", "format", "--check", "."),
             (uv, "run", "--frozen", "mypy", "src", "tests", "scripts"),
-            (uv, "run", "--frozen", "pytest"),
+            (uv, "run", "--frozen", "pytest", "--disable-socket", "--allow-hosts=127.0.0.1,::1"),
             (uv, "run", "--frozen", "bandit", "-r", "src", "-ll"),
             (uv, "run", "--frozen", "pip-audit", "-r", str(reqs), "--no-deps", "--disable-pip"),
         ]

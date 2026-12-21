@@ -1,6 +1,8 @@
 .*
 tests/
+tasks/
+scripts/
+examples/
 __pycache__/
 manifest.json
-server.json
 glama.json

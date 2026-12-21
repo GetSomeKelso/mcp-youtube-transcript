@@ -3,30 +3,36 @@ on:
   push:
     tags:
       - "v*.*.*"
-permissions:
-  id-token: write
-  contents: write
+permissions: {}
 jobs:
   publish:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v7
-      - name: Create package artifact
-        run: npx @anthropic-ai/mcpb pack
-      - name: Release
-        uses: softprops/action-gh-release@v2
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          files: "*.mcpb"
-      - name: Update fileSha256 in server.json
+          persist-credentials: false
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+      - name: Create package artifact
+        run: npx --yes @anthropic-ai/mcpb@2.1.2 pack
+      - name: Generate CycloneDX SBOM from the lockfile
         run: |
-          SHA256_HASH=$(sha256sum "mcp-youtube-transcript.mcpb" | awk '{print $1}')
-          jq --arg hash "$SHA256_HASH" '.packages[0].fileSha256 = $hash' server.json > server_tmp.json
-          mv server_tmp.json server.json
-          cat server.json
-      - name: Install MCP Publisher
-        run: |
-          curl -L "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_linux_amd64.tar.gz" | tar xz mcp-publisher
-      - name: Login to MCP Registry
-        run: ./mcp-publisher login github-oidc
-      - name: Publish to MCP Registry
-        run: ./mcp-publisher publish
+          uv sync --frozen
+          uv export --frozen --no-dev --no-hashes --no-emit-project -o "$RUNNER_TEMP/requirements.txt"
+          uv run --frozen cyclonedx-py requirements "$RUNNER_TEMP/requirements.txt" --of JSON -o sbom.cdx.json
+      - name: Compute checksums
+        run: sha256sum ./*.mcpb sbom.cdx.json | tee SHA256SUMS
+      - name: Release
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+        with:
+          files: |
+            *.mcpb
+            sbom.cdx.json
+            SHA256SUMS
