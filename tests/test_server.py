@@ -13,6 +13,8 @@ from youtube_transcript_api.proxies import GenericProxyConfig, WebshareProxyConf
 
 from mcp_youtube_transcript import AppContext, cli, server
 
+from .clitext import flat_output
+
 
 def is_webshare_proxy_config(obj: Any) -> TypeGuard[WebshareProxyConfig]:
     return isinstance(obj, WebshareProxyConfig)
@@ -97,7 +99,7 @@ def test_scrapingant_env_token_is_a_startup_error(monkeypatch: pytest.MonkeyPatc
     res = CliRunner().invoke(cli.main, [], env={"SCRAPINGANT_API_TOKEN": "abcdefg"})
     assert res.exit_code != 0
     assert not started
-    assert "ScrapingAnt removed" in " ".join(res.output.split())
+    assert "ScrapingAnt removed" in flat_output(res.output)
     assert "abcdefg" not in res.output
 
 

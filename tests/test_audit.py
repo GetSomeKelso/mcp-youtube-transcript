@@ -31,6 +31,7 @@ from mcp_youtube_transcript.audit import MIN_MAX_BYTES, AuditLogError, AuditLogg
 from mcp_youtube_transcript.cli import main
 from mcp_youtube_transcript.net import RateLimiter
 
+from .clitext import flat_output
 from .test_tools import VID, FakeDlp, FakeYtt, setup
 
 HOSTILE = json.loads((Path(__file__).parent / "fixtures" / "hostile_video.json").read_text(encoding="utf-8"))
@@ -308,7 +309,7 @@ def test_cli_env_var_and_startup_error(tmp_path: Path, monkeypatch: pytest.Monke
     assert CliRunner().invoke(main, []).exit_code == 0 and seen["audit_log"] is None
     monkeypatch.undo()
     res = CliRunner().invoke(main, ["--audit-log", str(tmp_path)])
-    assert res.exit_code == 2 and "audit log" in res.output and "directory" in res.output
+    assert res.exit_code == 2 and "audit log" in flat_output(res.output) and "directory" in flat_output(res.output)
     res = CliRunner().invoke(main, ["--audit-log-max-bytes", "5"])
     assert res.exit_code == 2
 

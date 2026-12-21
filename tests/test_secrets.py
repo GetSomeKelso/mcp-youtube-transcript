@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 import logging
-import re
 import sys
 from collections.abc import Iterator
 from types import SimpleNamespace
@@ -32,6 +31,8 @@ from mcp_youtube_transcript.net import (
     redact,
     register_secret,
 )
+
+from .clitext import PLAIN_ENV, flat_output
 
 PW = "p@ss:word"
 
@@ -170,11 +171,10 @@ def captured(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
 
 def _run(args: list[str], env: dict[str, str | None] | None = None) -> Any:
-    return CliRunner().invoke(cli.main, args, env={**CLEAN_ENV, **(env or {})})
+    return CliRunner().invoke(cli.main, args, env={**CLEAN_ENV, **PLAIN_ENV, **(env or {})})
 
 
-def _flat(output: str) -> str:
-    return re.sub(r"[\s│╭╮╰╯─]+", " ", output)
+_flat = flat_output
 
 
 @pytest.mark.parametrize(
