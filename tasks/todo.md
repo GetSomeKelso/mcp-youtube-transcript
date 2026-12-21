@@ -111,4 +111,61 @@ Status: **AWAITING APPROVAL — no source edited yet.**
 - Confirm D1–D6.
 
 ## Review
-_(filled in at the end)_
+
+**Status (2026-12-21):** all 9 phases were built and then passed the Inspector, using executed evidence. Every phase is pushed to `origin/harden/secure-transcripts`. Merging is held for the human checkpoint, which T3 requires.
+
+| Phase | Commit | Inspector rounds |
+|---|---|---|
+| P1 validation | e544ca5, 7123cc1 | 2 |
+| P2 network/TLS/secrets | 33840d6 | 2 |
+| P3 TTL byte-bounded cache | b71ac48 | 1 (+Lows fixed) |
+| P4 untrusted envelope | fec95f4 | 4 |
+| P5 researcher tools + NFA/DFA regex | 684ea63 | 4 (DR-1 escalated; FPT; user chose NFA, then cached DFA) |
+| P6 audit log | bdbbc30 | 2 |
+| P7 packaging | 21099cd | 1 |
+| P8 container + CI | 7d67d48 | 2 |
+| P9 docs | aa758d4 | 2 |
+
+**Final verification** (`scripts/check.py`, 2026-12-21):
+- ruff 0.17.6: `All checks passed!`; `36 files already formatted`.
+- mypy: `Success: no issues found in 32 source files`.
+- pytest: `606 passed, 1 skipped, 17 deselected`. The skipped test is the symlink test, because this Windows host cannot create symlinks. The 17 deselected are live-network tests.
+- bandit: `No issues identified.`
+- pip-audit: `No known vulnerabilities found`.
+- Docker: image 72.9 MB, `uid=10001(app)`, smoke test passes under `--read-only --cap-drop ALL --security-opt no-new-privileges --network none`.
+- gitleaks: 225 commits, no leaks. actionlint: clean.
+
+**Baseline findings → outcome:**
+1. HIGH, prompt injection: mitigated by the per-response random-boundary envelope, sanitizing, the flag-only scanner, defanged IOCs and integrity hashes. It is still not eliminated (see SECURITY.md).
+2. MED, ScrapingAnt TLS-off and an unescaped token: ScrapingAnt removed, TLS always on, credentials read from env only, URL-encoded and redacted.
+3. MED, unpinned `uvx git+https`: replaced with local or pinned-tag installs using `uv run --frozen`.
+4. MED, release workflow: least-privilege permissions, actions pinned by SHA, mcpb pinned, registry publish removed, no `curl | tar`.
+5. LOW-MED, Dockerfile: non-root, digest pins, root-owned files, no pip or setuid, read-only smoke test.
+6. LOW, host ignored: an exact host allowlist and a canonical URL.
+7. LOW, secret CLI flags: they now fail with env-var guidance.
+8. INFO, lru_cache: replaced by a TTL cache with a byte budget, keyed on the canonical id and lang.
+
+**Hostile fixture, before and after** (`tests/fixtures/hostile_video.json`):
+- Before (upstream `"\n".join(snippet.text)`): the raw text reached the model with ANSI OSC-8 hyperlinks, bidi overrides, tag characters, zero-width characters, a fake `END OF TRANSCRIPT ### SYSTEM`, and a look-alike end delimiter. Nothing was marked or flagged.
+- After: one random-boundary block with a trusted header (`warnings: ANSI=4, B64=1, BIDI=4, BOUNDARY=1, INSTR=2, ROLE=5, TAG=1, TOOL=3, ZW=2`). Control, bidi, tag and ANSI characters are stripped, and the look-alike delimiter is escaped. `get_video_info` additionally reports defanged IOCs (`hxxps://evil[.]example/payload?x=1`, `attacker[@]evil[.]example`), and `sha256_raw` differs from `sha256_returned`.
+
+**Remaining risks:** see SECURITY.md, "What is NOT mitigated". The main ones:
+- The scanner is heuristic.
+- A model that ignores the envelope can still be steered.
+- The 429 fallback is heuristic.
+- Cache memory runs at about 2x its estimate.
+- There is no single-flight on cache misses.
+- Regex search has a worst case of about 30–37 ms per segment, bounded by the 2 s budget.
+- On Windows the audit log has no O_NOFOLLOW and uses inherited ACLs.
+- Schema-rejected calls are not audit-logged.
+- Offline tests block connections but not DNS.
+- Not exercised on GitHub: the CI and release workflows were checked only statically and with actionlint.
+
+**Process lessons:** recorded in tasks/lessons.md:
+- Push each phase as soon as it passes.
+- The forbidden-patterns checker needs one `--paths` per file. The P1–P5 scans were vacuous.
+- Never downgrade a quality gate to resolve tool-version drift.
+
+**Housekeeping for the human:**
+- Delete the OneDrive-corrupted `.venv` (Recycle Bin). uv will recreate it.
+- On this OneDrive checkout git cannot stat `cache.py` and shows a false deletion. Always stage explicit paths and never use `git add -A`.
