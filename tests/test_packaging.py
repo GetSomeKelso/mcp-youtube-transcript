@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import importlib.util
 import json
 import re
@@ -49,7 +50,10 @@ def test_manifest_launches_frozen_and_webshare_is_sensitive() -> None:
     args = MANIFEST["server"]["mcp_config"]["args"]
     assert args[:4] == ["run", "--frozen", "--directory", "${__dirname}"]
     uc = MANIFEST["user_config"]
+    assert uc["webshare_proxy_username"]["sensitive"] is True  # identifies a paid account
     assert uc["webshare_proxy_password"]["sensitive"] is True
+    assert uc["http_proxy"]["sensitive"] is True  # proxy URLs can carry credentials
+    assert uc["https_proxy"]["sensitive"] is True
     assert uc["ca_bundle"]["type"] == "file"
 
 
@@ -134,3 +138,36 @@ def test_bundle_check_requires_lockfile() -> None:
 def test_no_server_json_or_scrapingant_in_packaging_files() -> None:
     assert not (ROOT / "server.json").exists()
     assert "server.json" not in (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("name", ["mcp.json", "claude_desktop_config.json"])
+def test_examples_carry_no_proxy_placeholders(name: str) -> None:
+    """A copied placeholder would become a live non-empty env value and configure a bogus proxy."""
+    text = (ROOT / "examples" / name).read_text(encoding="utf-8")
+    config = json.loads(text)
+    assert "env" not in config["mcpServers"]["ytt"]
+    assert "WEBSHARE" not in text.upper()
+    assert "OPTIONAL_" not in text
+
+
+def test_readme_ja_is_gone_and_unreferenced() -> None:
+    assert not (ROOT / "README.ja.md").exists()
+    for name in ("README.md", "SECURITY.md", ".mcpbignore", ".dockerignore", "pyproject.toml", "Dockerfile"):
+        assert "README.ja" not in (ROOT / name).read_text(encoding="utf-8"), name
+
+
+def test_version_flag_reports_this_package_not_rich_click() -> None:
+    res = CliRunner().invoke(cli.main, ["--version"])
+    assert res.exit_code == 0, res.output
+    assert importlib.metadata.version("mcp-youtube-transcript") in res.output
+    assert importlib.metadata.version("rich-click") not in res.output.replace(
+        importlib.metadata.version("mcp-youtube-transcript"), ""
+    )
+
+
+def test_mcp_server_reports_package_version() -> None:
+    from mcp_youtube_transcript import server
+
+    expected = importlib.metadata.version("mcp-youtube-transcript")
+    assert expected
+    assert server().version == expected

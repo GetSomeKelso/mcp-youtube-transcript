@@ -88,7 +88,7 @@ Status: **AWAITING APPROVAL — no source edited yet.**
 
 ### P9 Docs
 - `SECURITY.md`: threat model (assets; attackers: uploader, MITM, compromised dep, compromised proxy vendor, steered agent), design invariants (read-only, no shell/file/arbitrary fetch tools, TLS always on, YouTube-only hosts, canonical URL only), what is NOT mitigated, safe-usage guidance.
-- `README.md` (fork): install Desktop + Code, config table, security model, differences from upstream, upgrade + `git fetch upstream && git rebase upstream/main` procedure, yt-dlp bump procedure. Keep `README.ja.md` untouched with a note that it describes upstream.
+- `README.md` (fork): install Desktop + Code, config table, security model, differences from upstream, upgrade + `git fetch upstream && git rebase upstream/main` procedure, yt-dlp bump procedure. `README.ja.md` deleted (user decision: English only); no references remain.
 - `tasks/lessons.md` maintained; review section appended here at the end.
 
 ## 3. Acceptance tests (gate for DONE)

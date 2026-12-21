@@ -114,6 +114,7 @@
       "title": "HTTP proxy server URL",
       "description": "URL of an HTTP proxy server to use for requests (e.g. http://proxy.example.com:8080). Leave empty for none.",
       "required": false,
+      "sensitive": true,
       "default": ""
     },
     "https_proxy": {
@@ -121,6 +122,7 @@
       "title": "HTTPS proxy server URL",
       "description": "URL of an HTTPS proxy server to use for secure requests (e.g. https://proxy.example.com:8080). Leave empty for none.",
       "required": false,
+      "sensitive": true,
       "default": ""
     },
     "webshare_proxy_username": {
@@ -128,6 +130,7 @@
       "title": "Webshare proxy service username",
       "description": "Username for authentication with Webshare proxy service. Leave empty for none.",
       "required": false,
+      "sensitive": true,
       "default": ""
     },
     "webshare_proxy_password": {

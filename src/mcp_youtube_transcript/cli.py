@@ -130,7 +130,7 @@ def _check_proxy_flag(ctx: click.Context, param: click.Parameter, value: str | N
     show_default=True,
     help="Size cap of the audit log. At the cap writing stops with one warning; the file is not rotated.",
 )
-@click.version_option()
+@click.version_option(package_name="mcp-youtube-transcript")
 def main(
     response_limit: int | None,
     http_proxy: str | None,

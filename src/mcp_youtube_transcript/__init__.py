@@ -16,6 +16,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, time, timedelta
 from functools import partial
+from importlib import metadata
 from itertools import islice
 from pathlib import Path
 from time import monotonic
@@ -544,6 +545,13 @@ def _build_matcher(query: str, regex: bool) -> Callable[[str], bool]:
     return match
 
 
+def _package_version() -> str:
+    try:
+        return metadata.version("mcp-youtube-transcript")
+    except metadata.PackageNotFoundError:
+        return ""
+
+
 def server(
     response_limit: int | None = None,
     webshare_proxy_username: str | None = None,
@@ -570,6 +578,7 @@ def server(
     mcp = MCPServer(
         "YouTube Transcript",
         instructions=INSTRUCTIONS,
+        version=_package_version(),
         lifespan=partial(
             _app_lifespan,
             webshare_proxy_username=webshare_proxy_username,
