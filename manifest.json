@@ -2,17 +2,16 @@
   "$schema": "https://raw.githubusercontent.com/anthropics/mcpb/refs/heads/main/schemas/mcpb-manifest-v0.4.schema.json",
   "manifest_version": "0.4",
   "name": "mcp-youtube-transcript",
-  "display_name": "YouTube Transcript MCP Server",
+  "display_name": "YouTube Transcript MCP Server (hardened)",
   "version": "0.8.5",
-  "description": "MCP server retrieving transcripts of YouTube videos",
+  "description": "Hardened fork of jkawamoto/mcp-youtube-transcript (MIT): read-only YouTube transcript tools with untrusted-content envelopes, pinned dependencies and no TLS-verification bypass.",
   "author": {
-    "name": "Junpei Kawamoto",
-    "email": "kawamoto.junpei.s64@kyoto-u.jp",
-    "url": "https://github.com/jkawamoto"
+    "name": "GetSomeKelso",
+    "url": "https://github.com/GetSomeKelso"
   },
-  "homepage": "https://github.com/jkawamoto/mcp-youtube-transcript",
-  "documentation": "https://github.com/jkawamoto/mcp-youtube-transcript",
-  "support": "https://github.com/jkawamoto/mcp-youtube-transcript/issues",
+  "homepage": "https://github.com/GetSomeKelso/mcp-youtube-transcript",
+  "documentation": "https://github.com/GetSomeKelso/mcp-youtube-transcript",
+  "support": "https://github.com/GetSomeKelso/mcp-youtube-transcript/issues",
   "server": {
     "type": "uv",
     "entry_point": "src/mcp_youtube_transcript/__main__.py",
@@ -20,6 +19,7 @@
       "command": "uv",
       "args": [
         "run",
+        "--frozen",
         "--directory",
         "${__dirname}",
         "mcp-youtube-transcript",
@@ -29,9 +29,14 @@
       "env": {
         "WEBSHARE_PROXY_USERNAME": "${user_config.webshare_proxy_username}",
         "WEBSHARE_PROXY_PASSWORD": "${user_config.webshare_proxy_password}",
-        "SCRAPINGANT_API_TOKEN": "${user_config.scrapingant_api_token}",
         "HTTP_PROXY": "${user_config.http_proxy}",
-        "HTTPS_PROXY": "${user_config.https_proxy}"
+        "HTTPS_PROXY": "${user_config.https_proxy}",
+        "YTT_CA_BUNDLE": "${user_config.ca_bundle}",
+        "YTT_CACHE_TTL": "${user_config.cache_ttl}",
+        "YTT_CACHE_MAX_BYTES": "${user_config.cache_max_bytes}",
+        "YTT_DESCRIPTION_LIMIT": "${user_config.description_limit}",
+        "YTT_AUDIT_LOG": "${user_config.audit_log}",
+        "YTT_AUDIT_LOG_MAX_BYTES": "${user_config.audit_log_max_bytes}"
       }
     }
   },
@@ -45,8 +50,16 @@
       "description": "Fetches the transcript of a specified YouTube video with timestamps."
     },
     {
+      "name": "search_transcript",
+      "description": "Searches a video's transcript for a pattern and returns matching snippets with timestamps."
+    },
+    {
       "name": "get_video_info",
       "description": "Fetches the metadata of a specified YouTube video."
+    },
+    {
+      "name": "list_caption_tracks",
+      "description": "Lists the caption tracks available for a video."
     },
     {
       "name": "get_available_languages",
@@ -55,7 +68,7 @@
   ],
   "compatibility": {
     "runtimes": {
-      "python": ">=3.10"
+      "python": ">=3.11"
     }
   },
   "user_config": {
@@ -66,50 +79,89 @@
       "required": false,
       "default": 50000
     },
-    "webshare_proxy_username": {
-      "type": "string",
-      "title": "Webshare proxy service username",
-      "description": "Username for authentication with Webshare proxy service",
+    "description_limit": {
+      "type": "number",
+      "title": "Video description character limit",
+      "description": "Maximum characters of a video description returned (truncation is reported). 0 omits descriptions.",
       "required": false,
-      "default": ""
+      "default": 2000,
+      "min": 0
     },
-    "webshare_proxy_password": {
-      "type": "string",
-      "title": "Webshare proxy service password",
-      "description": "Password for authentication with Webshare proxy service",
+    "cache_ttl": {
+      "type": "number",
+      "title": "Cache lifetime (seconds)",
+      "description": "Seconds a fetched transcript/info stays cached in memory. 0 disables caching.",
       "required": false,
-      "sensitive": true,
-      "default": ""
+      "default": 600,
+      "min": 0
     },
-    "scrapingant_api_token": {
-      "type": "string",
-      "title": "ScrapingAnt API token",
-      "description": "API token for authentication with ScrapingAnt",
+    "cache_max_bytes": {
+      "type": "number",
+      "title": "Cache memory budget (bytes)",
+      "description": "Estimated total memory budget across all cached entries.",
       "required": false,
-      "sensitive": true,
-      "default": ""
+      "default": 8388608,
+      "min": 0
+    },
+    "ca_bundle": {
+      "type": "file",
+      "title": "Extra CA bundle (PEM)",
+      "description": "PEM file of extra trusted CAs, e.g. for a corporate TLS-inspecting proxy. TLS verification always stays on. Leave empty to use the default trust store.",
+      "required": false
     },
     "http_proxy": {
       "type": "string",
       "title": "HTTP proxy server URL",
-      "description": "URL of an HTTP proxy server to use for requests (e.g. http://proxy.example.com:8080)",
+      "description": "URL of an HTTP proxy server to use for requests (e.g. http://proxy.example.com:8080). Leave empty for none.",
       "required": false,
       "default": ""
     },
     "https_proxy": {
       "type": "string",
       "title": "HTTPS proxy server URL",
-      "description": "URL of an HTTPS proxy server to use for secure requests (e.g. https://proxy.example.com:8080)",
+      "description": "URL of an HTTPS proxy server to use for secure requests (e.g. https://proxy.example.com:8080). Leave empty for none.",
       "required": false,
       "default": ""
+    },
+    "webshare_proxy_username": {
+      "type": "string",
+      "title": "Webshare proxy service username",
+      "description": "Username for authentication with Webshare proxy service. Leave empty for none.",
+      "required": false,
+      "default": ""
+    },
+    "webshare_proxy_password": {
+      "type": "string",
+      "title": "Webshare proxy service password",
+      "description": "Password for authentication with Webshare proxy service. Leave empty for none.",
+      "required": false,
+      "sensitive": true,
+      "default": ""
+    },
+    "audit_log": {
+      "type": "string",
+      "title": "Audit log path",
+      "description": "Opt-in: absolute path of a file receiving one metadata-only JSON line per tool call (never transcript text, URLs or secrets). Leave empty to disable.",
+      "required": false,
+      "default": ""
+    },
+    "audit_log_max_bytes": {
+      "type": "number",
+      "title": "Audit log size cap (bytes)",
+      "description": "Size cap of the audit log. At the cap writing stops with one warning.",
+      "required": false,
+      "default": 52428800,
+      "min": 1048576
     }
   },
   "keywords": [
-    "youtube"
+    "youtube",
+    "transcript",
+    "mcp"
   ],
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/jkawamoto/mcp-youtube-transcript"
+    "url": "https://github.com/GetSomeKelso/mcp-youtube-transcript"
   }
 }

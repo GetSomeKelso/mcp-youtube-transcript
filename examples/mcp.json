@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "ytt": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--frozen",
+        "--directory",
+        "<ABSOLUTE_PATH_TO_CLONE>",
+        "mcp-youtube-transcript"
+      ],
+      "env": {
+        "WEBSHARE_PROXY_USERNAME": "<OPTIONAL_WEBSHARE_USERNAME>",
+        "WEBSHARE_PROXY_PASSWORD": "<OPTIONAL_WEBSHARE_PASSWORD>"
+      }
+    }
+  }
+}

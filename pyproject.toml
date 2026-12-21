@@ -22,21 +22,25 @@ classifiers = [
     "Programming Language :: Python :: 3.15",
 ]
 dependencies = [
-    "humanize>=4.13",
-    "mcp>=2",
-    "pydantic>=2.10.6",
-    "requests>=2.32.3",
-    "rich-click>=1.8.8",
-    "youtube-transcript-api>=1.1",
-    "yt-dlp>=2025.9.26",
+    "humanize>=4.13,<5",
+    "mcp>=2.3,<2.4",
+    "pydantic>=2.10.6,<3",
+    "requests>=2.32.3,<3",
+    "rich-click>=1.8.8,<2",
+    "youtube-transcript-api>=1.1,<2",
+    "yt-dlp>=2026.11.23,<2027.1",
 ]
 scripts.mcp-youtube-transcript = "mcp_youtube_transcript.cli:main"
 
 [dependency-groups]
 dev = [
+    "bandit==1.9.4",
     "bump-my-version>=1.1.1",
     "cryptography>=51.0.1",
+    "cyclonedx-bom==9.0.2",
     "hypothesis>=6.177.1",
+    "mypy==2.5.0",
+    "pip-audit==2.10.1",
     "pre-commit>=4.1",
     "pre-commit-uv>=4.1.4",
     "pytest>=8.3.5",
@@ -48,6 +52,10 @@ dev = [
 [tool.ruff]
 target-version = "py311"
 line-length = 120
+
+[tool.ruff.lint.per-file-ignores]
+# dev scripts invoke pinned tools (uv, npx) with fixed argument lists; no untrusted input.
+"scripts/*" = [ "S603" ]
 
 [tool.pytest.ini_options]
 addopts = "-m 'not live'"
@@ -72,8 +80,6 @@ commit = true
 files = [
     { replace = 'version = "{new_version}"', filename = "pyproject.toml", search = 'version = "{current_version}"' },
     { replace = '"version": "{new_version}"', filename = "manifest.json", search = '"version": "{current_version}"' },
-    { replace = '"version": "{new_version}"', filename = "server.json", search = '"version": "{current_version}"' },
-    { replace = "download/v{new_version}", filename = "server.json", search = "download/v{current_version}" },
 ]
 pre_commit_hooks = [
     "uv sync",

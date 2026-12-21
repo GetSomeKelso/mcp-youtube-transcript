@@ -1,6 +1,14 @@
 .*
+.git
+.tmp
+.venv
+.github
 tests/
+tasks/
 __pycache__/
+*.pyc
+*.mcpb
+.env*
 Dockerfile
 server.json
 glama.json
