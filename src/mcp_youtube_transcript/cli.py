@@ -15,6 +15,7 @@ import rich_click as click
 from click.core import ParameterSource
 
 from mcp_youtube_transcript import DEFAULT_DESCRIPTION_LIMIT, MAX_DESCRIPTION_LIMIT, server
+from mcp_youtube_transcript.audit import DEFAULT_MAX_BYTES, MAX_MAX_BYTES, MIN_MAX_BYTES, AuditLogError
 from mcp_youtube_transcript.cache import MAX_CACHE_BYTES, MAX_TTL
 from mcp_youtube_transcript.net import RedactingFormatter
 
@@ -108,6 +109,23 @@ def _check_proxy_flag(ctx: click.Context, param: click.Parameter, value: str | N
     show_default=True,
     help="Maximum characters of a video description returned (truncation is reported). 0 omits descriptions.",
 )
+@click.option(
+    "--audit-log",
+    metavar="PATH",
+    envvar="YTT_AUDIT_LOG",
+    help=(
+        "Append one metadata-only JSON line per tool call to PATH (opt-in; never transcript text, URLs or secrets). "
+        "This is the only file the server writes. Directories and symlinks are rejected."
+    ),
+)
+@click.option(
+    "--audit-log-max-bytes",
+    type=click.IntRange(MIN_MAX_BYTES, MAX_MAX_BYTES),
+    envvar="YTT_AUDIT_LOG_MAX_BYTES",
+    default=DEFAULT_MAX_BYTES,
+    show_default=True,
+    help="Size cap of the audit log. At the cap writing stops with one warning; the file is not rotated.",
+)
 @click.version_option()
 def main(
     response_limit: int | None,
@@ -117,6 +135,8 @@ def main(
     cache_ttl: float,
     cache_max_bytes: int,
     description_limit: int,
+    audit_log: str | None,
+    audit_log_max_bytes: int,
 ) -> None:
     """YouTube Transcript MCP server.
 
@@ -135,15 +155,21 @@ def main(
     logger = logging.getLogger(__name__)
 
     logger.info("starting Youtube Transcript MCP server")
-    server(
-        response_limit,
-        webshare_proxy_username=os.environ.get("WEBSHARE_PROXY_USERNAME"),
-        webshare_proxy_password=os.environ.get("WEBSHARE_PROXY_PASSWORD"),
-        http_proxy=http_proxy,
-        https_proxy=https_proxy,
-        ca_bundle=ca_bundle,
-        cache_ttl=cache_ttl,
-        cache_max_bytes=cache_max_bytes,
-        description_limit=description_limit,
-    ).run()
+    try:
+        mcp = server(
+            response_limit,
+            webshare_proxy_username=os.environ.get("WEBSHARE_PROXY_USERNAME"),
+            webshare_proxy_password=os.environ.get("WEBSHARE_PROXY_PASSWORD"),
+            http_proxy=http_proxy,
+            https_proxy=https_proxy,
+            ca_bundle=ca_bundle,
+            cache_ttl=cache_ttl,
+            cache_max_bytes=cache_max_bytes,
+            description_limit=description_limit,
+            audit_log=audit_log,
+            audit_log_max_bytes=audit_log_max_bytes,
+        )
+    except AuditLogError as exc:
+        raise click.UsageError(f"audit log: {exc}") from None
+    mcp.run()
     logger.info("closed Youtube Transcript MCP server")

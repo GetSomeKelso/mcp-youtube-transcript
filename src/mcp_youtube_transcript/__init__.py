@@ -40,6 +40,8 @@ from yt_dlp.extractor.youtube import YoutubeIE
 from yt_dlp.networking.exceptions import HTTPError as YtDlpHTTPError
 from yt_dlp.utils import DownloadError
 
+from .audit import DEFAULT_MAX_BYTES as AUDIT_DEFAULT_MAX_BYTES
+from .audit import AuditLogger, audited, check_max_bytes
 from .cache import DEFAULT_MAX_BYTES, DEFAULT_TTL, MAX_CACHE_BYTES, MAX_TTL, TTLBytesCache
 from .nfa import compile_pattern
 from .net import (
@@ -285,19 +287,23 @@ def _proxy_config_to_ytdlp_params(proxy_config: ProxyConfig | None) -> dict[str,
     return {}
 
 
+class InputRejectedError(ToolError):
+    """A tool argument failed validation (logged as outcome "rejected" in the audit log)."""
+
+
 def _checked_id(url: str) -> str:
     """Validate `url` at the tool boundary, converting failures to ToolError."""
     try:
         return parse_video_id(url)
     except InvalidInputError as exc:
-        raise ToolError(str(exc)) from exc
+        raise InputRejectedError(str(exc)) from exc
 
 
 def _checked_lang(lang: str) -> str:
     try:
         return validate_lang(lang)
     except InvalidInputError as exc:
-        raise ToolError(str(exc)) from exc
+        raise InputRejectedError(str(exc)) from exc
 
 
 def _acquire(ctx: AppContext) -> None:
@@ -520,16 +526,16 @@ def _fold(text: str) -> str:
 def _build_matcher(query: str, regex: bool) -> Callable[[str], bool]:
     """Validate `query` and return a predicate over one (sanitized) caption line."""
     if not 1 <= len(query) <= MAX_QUERY_LENGTH:
-        raise ToolError(f"query must be 1-{MAX_QUERY_LENGTH} characters")
+        raise InputRejectedError(f"query must be 1-{MAX_QUERY_LENGTH} characters")
     if not regex:
         needle = _fold(query)
         if not needle:
-            raise ToolError("query must not be empty")
+            raise InputRejectedError("query must not be empty")
         return lambda text: needle in _fold(text)
     try:
         nfa = compile_pattern(query)
     except InvalidInputError as exc:
-        raise ToolError(sanitize(redact(str(exc))[:MAX_ERROR_CHARS], "error").clean) from None
+        raise InputRejectedError(sanitize(redact(str(exc))[:MAX_ERROR_CHARS], "error").clean) from None
 
     def match(text: str) -> bool:
         return nfa.search(text[:REGEX_TEXT_CAP])
@@ -547,6 +553,8 @@ def server(
     cache_ttl: float = DEFAULT_TTL,
     cache_max_bytes: int = DEFAULT_MAX_BYTES,
     description_limit: int = DEFAULT_DESCRIPTION_LIMIT,
+    audit_log: str | None = None,
+    audit_log_max_bytes: int = AUDIT_DEFAULT_MAX_BYTES,
 ) -> MCPServer:
     """Initializes the MCP server."""
     _check_cache_options(cache_ttl, cache_max_bytes)
@@ -554,6 +562,10 @@ def server(
         raise ValueError(f"description_limit must be between 0 and {MAX_DESCRIPTION_LIMIT} (0 omits descriptions)")
     if ca_bundle and not Path(ca_bundle).is_file():
         raise ValueError(f"CA bundle not found: {ca_bundle}")
+    check_max_bytes(audit_log_max_bytes)
+    # Opened here, once, so a bad path fails at startup (AuditLogError) rather than at the first call.
+    audit = AuditLogger(audit_log, audit_log_max_bytes) if audit_log else None
+    audit_tool = audited(audit, rejected=(InputRejectedError,))
     mcp = MCPServer(
         "YouTube Transcript",
         instructions=INSTRUCTIONS,
@@ -655,6 +667,7 @@ def server(
         annotations=READ_ONLY,
         description="Retrieves the transcript of a YouTube video." + _TOOL_NOTE,
     )
+    @audit_tool
     def get_transcript(
         ctx: Context[AppContext, ServerSession],
         url: str = Field(description="The URL of the YouTube video"),
@@ -671,6 +684,7 @@ def server(
         annotations=READ_ONLY,
         description="Retrieves the transcript of a YouTube video with timestamps." + _TOOL_NOTE,
     )
+    @audit_tool
     def get_timed_transcript(
         ctx: Context[AppContext, ServerSession],
         url: str = Field(description="The URL of the YouTube video"),
@@ -693,6 +707,7 @@ def server(
             + _TOOL_NOTE
         ),
     )
+    @audit_tool
     def search_transcript(
         ctx: Context[AppContext, ServerSession],
         url: str = Field(description="The URL of the YouTube video"),
@@ -790,6 +805,7 @@ def server(
         annotations=READ_ONLY,
         description="Retrieves the video information (title, channel, description, chapters, counts)." + _TOOL_NOTE,
     )
+    @audit_tool
     def get_video_info(
         ctx: Context[AppContext, ServerSession],
         url: str = Field(description="The URL of the YouTube video"),
@@ -867,6 +883,7 @@ def server(
             + _TOOL_NOTE
         ),
     )
+    @audit_tool
     def list_caption_tracks(
         ctx: Context[AppContext, ServerSession],
         url: str = Field(description="The URL of the YouTube video"),
@@ -878,6 +895,7 @@ def server(
         annotations=READ_ONLY,
         description="Alias of list_caption_tracks, kept for compatibility." + _TOOL_NOTE,
     )
+    @audit_tool
     def get_available_languages(
         ctx: Context[AppContext, ServerSession],
         url: str = Field(description="The URL of the YouTube video"),

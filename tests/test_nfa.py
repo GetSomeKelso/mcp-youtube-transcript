@@ -313,10 +313,8 @@ def test_only_invalid_input_error_escapes_on_fuzzed_patterns() -> None:
             continue
         assert nfa.search("ab 1_") == nfa.search_nfa("ab 1_")
     for pattern in ["(" * 199, ")" * 199, "[" * 199, "(?:" * 66, "(|" * 99, "(a|" * 66, "\\" * 199, "{" * 199]:
-        try:
+        with pytest.raises(InvalidInputError):
             compile_pattern(pattern)
-        except InvalidInputError:
-            pass
 
 
 def test_dfa_cache_memory_is_bounded() -> None:
