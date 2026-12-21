@@ -49,6 +49,12 @@ dev = [
 target-version = "py311"
 line-length = 120
 
+[tool.pytest.ini_options]
+addopts = "-m 'not live'"
+markers = [
+    "live: network/cassette tests against a real server subprocess (deselected by default; run with -m live)",
+]
+
 [tool.pyproject-fmt]
 indent = 4
 

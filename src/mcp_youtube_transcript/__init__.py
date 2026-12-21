@@ -8,6 +8,8 @@
 from __future__ import annotations
 
 import re
+from time import monotonic
+import unicodedata
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 import os
@@ -23,7 +25,7 @@ import requests
 from mcp import ServerSession
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.types import CallToolResult, TextContent
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import AwareDatetime, BaseModel, Field
 from youtube_transcript_api import (
     FetchedTranscriptSnippet,
@@ -39,6 +41,7 @@ from yt_dlp.networking.exceptions import HTTPError as YtDlpHTTPError
 from yt_dlp.utils import DownloadError
 
 from .cache import DEFAULT_MAX_BYTES, DEFAULT_TTL, MAX_CACHE_BYTES, MAX_TTL, TTLBytesCache
+from .nfa import compile_pattern
 from .net import (
     MAX_ERROR_CHARS,
     YTDLP_SOCKET_TIMEOUT,
@@ -53,10 +56,14 @@ from .net import (
 )
 from .untrusted import (
     NOTICE,
+    Chapter,
     Envelope,
+    Match,
     Part,
     Segment,
     Source,
+    Track,
+    VideoFacts,
     sanitize,
     build_envelope,
     collapse_newlines,
@@ -67,6 +74,19 @@ from .validate import InvalidInputError, canonical_url, parse_video_id, validate
 
 DEFAULT_DESCRIPTION_LIMIT: Final = 2000
 MAX_DESCRIPTION_LIMIT: Final = 100_000
+
+MAX_QUERY_LENGTH: Final = 200
+MAX_SNIPPET_CHARS: Final = 500  # per returned/rendered caption line in search results
+REGEX_TEXT_CAP: Final = 150  # regex mode only looks at this many chars of one caption line
+SEARCH_BUDGET_SECONDS: float = 2.0  # wall-clock budget for one search, checked between snippets
+MAX_CHAPTERS: Final = 500
+MAX_TRACKS: Final = 200
+MAX_TRANSLATIONS: Final = 300
+CHARS_PER_TOKEN: Final = 4  # documented approximation behind `token_budget`
+_CHANNEL_ID_RE: Final = re.compile(r"UC[A-Za-z0-9_-]{22}")
+READ_ONLY: Final = ToolAnnotations(
+    read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=True
+)
 
 INSTRUCTIONS: Final = (
     NOTICE + " Every tool returns a structured envelope: `provenance`, `integrity`, `warnings[]`, `iocs` (defanged "
@@ -184,14 +204,6 @@ async def _app_lifespan(
                 os.environ["SSL_CERT_FILE"] = prior_cert_file
 
 
-class Transcript(BaseModel):
-    """Legacy (pre-envelope) transcript shape; no longer returned by any tool. Kept until P5 reworks tests/test_mcp.py."""
-
-    title: str = Field(description="Title of the video")
-    transcript: str = Field(description="Transcript of the video")
-    next_cursor: int | None = Field(description="Cursor to retrieve the next page of the transcript", default=None)
-
-
 class TranscriptSnippet(BaseModel):
     """Transcript snippet of a YouTube video."""
 
@@ -209,12 +221,12 @@ class TranscriptSnippet(BaseModel):
         return cls(text=snippet.text, start=snippet.start, duration=snippet.duration)
 
 
-class TimedTranscript(BaseModel):
-    """Legacy (pre-envelope) timed-transcript shape; no longer returned by any tool. See `Transcript`."""
+class ChapterInfo(BaseModel):
+    """A raw (untrusted-title) chapter as reported by yt-dlp."""
 
-    title: str = Field(description="Title of the video")
-    snippets: list[TranscriptSnippet] = Field(description="Transcript snippets of the video")
-    next_cursor: int | None = Field(description="Cursor to retrieve the next page of the transcript", default=None)
+    start: float
+    end: float
+    title: str
 
 
 class VideoInfo(BaseModel):
@@ -225,6 +237,14 @@ class VideoInfo(BaseModel):
     uploader: str = Field(description="Uploader of the video")
     upload_date: AwareDatetime = Field(description="Upload date of the video")
     duration: str = Field(description="Duration of the video")
+    channel: str = Field(default="", description="Channel name")
+    channel_id: str | None = Field(default=None, description="Validated YouTube channel id")
+    view_count: int | None = None
+    like_count: int | None = None
+    chapters: list[ChapterInfo] = Field(default_factory=list)
+    raw_chapters: list[dict[str, Any]] = Field(
+        default_factory=list, description="Upstream chapter dicts (scalar values only); hashed into sha256_raw"
+    )
 
 
 def _parse_time_info(date: int, timestamp: int, duration: int) -> tuple[datetime, str]:
@@ -374,6 +394,42 @@ def _fetch_transcript_snippets(ctx: AppContext, video_id: str, lang: str) -> Fet
     return Fetched(info.title, transcripts.snippets, source, language if isinstance(language, str) else None)
 
 
+def _int_or_none(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float) or value != value or abs(value) > 1e9:
+        return None
+    return float(value)
+
+
+def _parse_chapters(raw: object) -> list[ChapterInfo]:
+    """yt-dlp `chapters` -> validated list; anything malformed is skipped (the key may be absent or odd)."""
+    if not isinstance(raw, list):
+        return []
+    out: list[ChapterInfo] = []
+    for item in raw[:MAX_CHAPTERS]:
+        if not isinstance(item, dict):
+            continue
+        start, end, title = _number(item.get("start_time")), _number(item.get("end_time")), item.get("title")
+        if start is None or end is None or not isinstance(title, str):
+            continue
+        out.append(ChapterInfo(start=start, end=end, title=title))
+    return out
+
+
+def _raw_chapters(raw: object) -> list[dict[str, Any]]:
+    """The upstream chapters list as given (first MAX_CHAPTERS dict entries), JSON scalar values only."""
+    if not isinstance(raw, list):
+        return []
+    return [
+        {str(k): v for k, v in item.items() if v is None or isinstance(v, str | int | float | bool)}
+        for item in raw[:MAX_CHAPTERS]
+        if isinstance(item, dict)
+    ]
+
+
 def _fetch_video_info(ctx: AppContext, video_id: str) -> VideoInfo:
     _acquire(ctx)
     try:
@@ -388,12 +444,20 @@ def _fetch_video_info(ctx: AppContext, video_id: str) -> VideoInfo:
         uploader=res["uploader"] or "",
         upload_date=upload_date,
         duration=duration,
+        channel=res.get("channel") if isinstance(res.get("channel"), str) else "",
+        channel_id=res["channel_id"]
+        if isinstance(res.get("channel_id"), str) and _CHANNEL_ID_RE.fullmatch(res["channel_id"])
+        else None,
+        view_count=_int_or_none(res.get("view_count")),
+        like_count=_int_or_none(res.get("like_count")),
+        chapters=_parse_chapters(res.get("chapters")),
+        raw_chapters=_raw_chapters(res.get("chapters")),
     )
 
 
-def _safe_language(code: str | None) -> str | None:
+def _safe_language(code: object) -> str | None:
     """Upstream language codes go into the trusted header, so they must pass the same check as inputs."""
-    if code is None:
+    if not isinstance(code, str):
         return None
     try:
         return validate_lang(code)
@@ -413,6 +477,64 @@ def _clock(start: float) -> str:
     h, rem = divmod(total, 3600)
     m, sec = divmod(rem, 60)
     return f"{h}:{m:02d}:{sec:02d}" if h else f"{m:02d}:{sec:02d}"
+
+
+def _raw_transcript(fetched: Fetched) -> dict[str, Any]:
+    """Untouched upstream fields hashed into `integrity.sha256_raw` (whole transcript, before any paging)."""
+    return {
+        "title": fetched.title,
+        "snippets": [{"text": x.text, "start": x.start, "duration": x.duration} for x in fetched.snippets],
+    }
+
+
+def _one_line(text: str, cap: int) -> str:
+    return sanitize(collapse_newlines(text)).clean[:cap]
+
+
+def _track(t: object) -> Track | None:
+    """A trusted `Track` from an upstream transcript descriptor; None if its language code does not validate."""
+    code = _safe_language(getattr(t, "language_code", None))
+    if code is None:
+        return None
+    translatable = bool(getattr(t, "is_translatable", False))
+    translations: list[str] = []
+    if translatable:
+        for x in islice(getattr(t, "translation_languages", None) or [], MAX_TRANSLATIONS):
+            tcode = _safe_language(getattr(x, "language_code", None))
+            if tcode is not None:
+                translations.append(tcode)
+    name = getattr(t, "language", "")
+    return Track(
+        language_code=code,
+        language=_one_line(name, 100) if isinstance(name, str) else "",
+        kind="auto" if getattr(t, "is_generated", False) else "manual",
+        translatable=translatable,
+        translation_languages=translations,
+    )
+
+
+def _fold(text: str) -> str:
+    return unicodedata.normalize("NFKC", text).casefold()
+
+
+def _build_matcher(query: str, regex: bool) -> Callable[[str], bool]:
+    """Validate `query` and return a predicate over one (sanitized) caption line."""
+    if not 1 <= len(query) <= MAX_QUERY_LENGTH:
+        raise ToolError(f"query must be 1-{MAX_QUERY_LENGTH} characters")
+    if not regex:
+        needle = _fold(query)
+        if not needle:
+            raise ToolError("query must not be empty")
+        return lambda text: needle in _fold(text)
+    try:
+        nfa = compile_pattern(query)
+    except InvalidInputError as exc:
+        raise ToolError(sanitize(redact(str(exc))[:MAX_ERROR_CHARS], "error").clean) from None
+
+    def match(text: str) -> bool:
+        return nfa.search(text[:REGEX_TEXT_CAP])
+
+    return match
 
 
 def server(
@@ -450,35 +572,61 @@ def server(
     # The tools are plain `def`s on purpose: the SDK runs sync tools on a worker thread, so blocking upstream
     # calls (requests / yt-dlp) never stall the event loop.
 
+    def effective_limit(token_budget: int | None) -> int | None:
+        """Spec P5: min(response_limit, token_budget * 4); None means unpaged."""
+        limit = response_limit if response_limit is not None and response_limit > 0 else None
+        if token_budget is not None:
+            budget = token_budget * CHARS_PER_TOKEN
+            limit = budget if limit is None else min(limit, budget)
+        return limit
+
     def transcript_envelope(
-        tool: str, ctx: Context[AppContext, ServerSession], url: str, lang: str, next_cursor: int | None, timed: bool
+        tool: str,
+        ctx: Context[AppContext, ServerSession],
+        url: str,
+        lang: str,
+        next_cursor: int | None,
+        token_budget: int | None,
+        timed: bool,
     ) -> CallToolResult:
         video_id = _checked_id(url)
         fetched = _get_transcript_snippets(ctx.request_context.lifespan_context, video_id, _checked_lang(lang))
         start = int(next_cursor or 0)
-        paging = response_limit is not None and response_limit > 0
+        limit = effective_limit(token_budget)
         lines: list[tuple[str, str]] = []
         cursor: int | None = None
         size = len(fetched.title) + 1 if timed else 0
         segments: list[Segment] = []
+        truncated_fields: dict[str, int] = {}
+
+        def cost_of(snippet: FetchedTranscriptSnippet, text: str) -> int:
+            if timed:
+                return len(TranscriptSnippet(text=text, start=snippet.start, duration=snippet.duration)) + 1
+            return len(text) + 1
+
         for i, snippet in islice(enumerate(fetched.snippets), start, None):
             text = collapse_newlines(snippet.text) if timed else snippet.text
-            if paging:
-                cost = len(TranscriptSnippet.from_fetched_transcript_snippet(snippet)) if timed else len(text)
-                if size + cost + 1 > (response_limit or 0):
-                    cursor = i
-                    break
-                size += cost + 1
+            if limit is not None:
+                cost = cost_of(snippet, text)
+                if size + cost > limit:
+                    if lines:
+                        cursor = i
+                        break
+                    # Always emit at least one snippet per page (else an oversized snippet would repeat the same
+                    # cursor forever): cut its text to what fits and say so.
+                    original = len(text)
+                    text = text[: max(0, limit - size - (cost - original))]
+                    while text and size + cost_of(snippet, text) > limit:
+                        text = text[: len(text) * 3 // 4]
+                    truncated_fields[f"snippet_{i}"] = original
+                    cost = cost_of(snippet, text)
+                size += cost
             lines.append((f"[{_clock(snippet.start)}] " if timed else "", text))
             if timed:
                 # content is "title: ...\ntranscript:\n<one line per snippet>": snippet lines begin at line 2
                 segments.append(
                     Segment(index=2 + len(segments), snippet=i, start=snippet.start, duration=snippet.duration)
                 )
-        raw = {
-            "title": fetched.title,
-            "snippets": [{"text": x.text, "start": x.start, "duration": x.duration} for x in fetched.snippets],
-        }
         env = build_envelope(
             tool,
             make_provenance(video_id, fetched.source, _safe_language(fetched.language)),
@@ -486,13 +634,27 @@ def server(
                 Part("title", fetched.title, prefix="title: ", single_line=True),
                 Part("transcript", "", prefix="transcript:\n", items=tuple(lines)),
             ],
-            raw_upstream=raw,
+            raw_upstream=_raw_transcript(fetched),
             next_cursor=cursor,
+            truncated_fields=truncated_fields,
             segments=segments if timed else None,
         )
         return _result(env)
 
-    @mcp.tool(description="Retrieves the transcript of a YouTube video." + _TOOL_NOTE)
+    token_field = Field(
+        description=(
+            "Optional page-size cap in tokens, approximated as characters / 4 (an approximation, not a tokenizer): "
+            "the page limit is min(response_limit, token_budget * 4) characters"
+        ),
+        default=None,
+        ge=1,
+    )
+
+    @mcp.tool(
+        title="Get transcript",
+        annotations=READ_ONLY,
+        description="Retrieves the transcript of a YouTube video." + _TOOL_NOTE,
+    )
     def get_transcript(
         ctx: Context[AppContext, ServerSession],
         url: str = Field(description="The URL of the YouTube video"),
@@ -500,10 +662,15 @@ def server(
         next_cursor: int | None = Field(
             description="Cursor to retrieve the next page of the transcript", default=None, ge=0
         ),
+        token_budget: int | None = token_field,
     ) -> Annotated[CallToolResult, Envelope]:
-        return transcript_envelope("get_transcript", ctx, url, lang, next_cursor, timed=False)
+        return transcript_envelope("get_transcript", ctx, url, lang, next_cursor, token_budget, timed=False)
 
-    @mcp.tool(description="Retrieves the transcript of a YouTube video with timestamps." + _TOOL_NOTE)
+    @mcp.tool(
+        title="Get timed transcript",
+        annotations=READ_ONLY,
+        description="Retrieves the transcript of a YouTube video with timestamps." + _TOOL_NOTE,
+    )
     def get_timed_transcript(
         ctx: Context[AppContext, ServerSession],
         url: str = Field(description="The URL of the YouTube video"),
@@ -511,10 +678,118 @@ def server(
         next_cursor: int | None = Field(
             description="Cursor to retrieve the next page of the transcript", default=None, ge=0
         ),
+        token_budget: int | None = token_field,
     ) -> Annotated[CallToolResult, Envelope]:
-        return transcript_envelope("get_timed_transcript", ctx, url, lang, next_cursor, timed=True)
+        return transcript_envelope("get_timed_transcript", ctx, url, lang, next_cursor, token_budget, timed=True)
 
-    @mcp.tool(description="Retrieves the video information (title, uploader, description)." + _TOOL_NOTE)
+    @mcp.tool(
+        title="Search transcript",
+        annotations=READ_ONLY,
+        description=(
+            "Searches a video's captions for a plain (case-insensitive) substring or a restricted regular expression "
+            "and returns matching lines with context and youtu.be deep links. Regex mode never uses Python's `re`; it "
+            "supports only literals, `.`, `[...]`/`[^...]` (ranges, \\d \\w \\s \\D \\W \\S), `\\b`, `^`, `$`, "
+            "`(...)` and `(?:...)` (grouping only), `|`, and `* + ?` / `{m}` `{m,}` `{m,n}` (bounds up to 50)."
+            + _TOOL_NOTE
+        ),
+    )
+    def search_transcript(
+        ctx: Context[AppContext, ServerSession],
+        url: str = Field(description="The URL of the YouTube video"),
+        query: str = Field(description=f"Text to find (1-{MAX_QUERY_LENGTH} characters)"),
+        regex: bool = Field(
+            description=(
+                "Treat `query` as a restricted regular expression, always case-insensitive, matched by a built-in "
+                "linear-time engine (not Python's `re`). Supported: literals, `.`, `[...]` and `[^...]` with ranges, "
+                "`\\d \\w \\s \\D \\W \\S`, `\\b`, `^`, `$` (anchored to the caption line), `(...)` and `(?:...)` "
+                "(grouping only, no capture), `|`, and `* + ?` / `{m}` `{m,}` `{m,n}` with bounds up to 50 (a trailing "
+                "lazy `?` is accepted). Escape `. \\ ( ) [ ] | * + ? { } ^ $ - /` with a backslash. Rejected: "
+                "flags, lookarounds, back-references, `\\p`, patterns over 200 characters or 2000 NFA states. "
+                f"Only the first {REGEX_TEXT_CAP} characters of each caption line are searched"
+            ),
+            default=False,
+        ),
+        context_lines: int = Field(description="Caption lines to show before and after a match", default=1, ge=0, le=5),
+        lang: str = Field(description="The preferred language for the transcript", default="en"),
+        max_matches: int = Field(description="Maximum matches to return", default=20, ge=1, le=100),
+    ) -> Annotated[CallToolResult, Envelope]:
+        video_id = _checked_id(url)
+        lang = _checked_lang(lang)
+        matcher = _build_matcher(query, regex)  # rejects bad queries before any upstream work
+        fetched = _get_transcript_snippets(ctx.request_context.lifespan_context, video_id, lang)
+        limit = effective_limit(None)
+
+        deadline = monotonic() + SEARCH_BUDGET_SECONDS
+        # The search runs on exactly the text that is returned: sanitized, one line per snippet.
+        texts = [sanitize(collapse_newlines(s.text)).clean for s in fetched.snippets]
+        hits: list[int] = []
+        capped = 0
+        notices: list[str] = []
+        for i, text in enumerate(texts):
+            if monotonic() > deadline:
+                notices.append("search exceeded time budget; partial results returned")
+                break
+            if regex and len(text) > REGEX_TEXT_CAP:
+                capped += 1
+            if matcher(text):
+                hits.append(i)
+
+        items: list[tuple[str, str]] = []
+        segments: list[Segment] = []
+        matches: list[Match] = []
+        size = len(fetched.title) + 1
+        for hit in hits[:max_matches]:
+            snippet = fetched.snippets[hit]
+            block = [
+                (f"{'>' if j == hit else ' '} [{_clock(fetched.snippets[j].start)}] ", texts[j][:MAX_SNIPPET_CHARS])
+                for j in range(max(0, hit - context_lines), min(len(texts), hit + context_lines + 1))
+            ]
+            block_size = sum(len(p) + len(t) + 1 for p, t in block) + 4
+            if limit is not None and matches and size + block_size > limit:
+                break
+            size += block_size
+            if items:
+                items.append(("---", ""))
+            for j, (prefix, text) in zip(
+                range(max(0, hit - context_lines), hit + context_lines + 1), block, strict=False
+            ):
+                if j == hit:
+                    segments.append(
+                        Segment(index=2 + len(items), snippet=hit, start=snippet.start, duration=snippet.duration)
+                    )
+                items.append((prefix, text))
+            matches.append(
+                Match(
+                    snippet=texts[hit][:MAX_SNIPPET_CHARS],
+                    start=snippet.start,
+                    url=f"https://youtu.be/{video_id}?t={int(snippet.start)}",  # id is the validated one
+                )
+            )
+        truncated_fields: dict[str, int] = {}
+        if len(hits) > len(matches):
+            truncated_fields["matches"] = len(hits)
+        if capped:
+            truncated_fields["regex_snippets_capped"] = capped
+        env = build_envelope(
+            "search_transcript",
+            make_provenance(video_id, fetched.source, _safe_language(fetched.language)),
+            [
+                Part("title", fetched.title, prefix="title: ", single_line=True),
+                Part("matches", "", prefix="matches:\n", items=tuple(items), single_line=True),
+            ],
+            raw_upstream=_raw_transcript(fetched),
+            truncated_fields=truncated_fields,
+            segments=segments,
+            matches=matches,
+            notices=notices,
+        )
+        return _result(env)
+
+    @mcp.tool(
+        title="Get video info",
+        annotations=READ_ONLY,
+        description="Retrieves the video information (title, channel, description, chapters, counts)." + _TOOL_NOTE,
+    )
     def get_video_info(
         ctx: Context[AppContext, ServerSession],
         url: str = Field(description="The URL of the YouTube video"),
@@ -527,37 +802,89 @@ def server(
             truncated["description"] = len(info.description)
         if description_limit == 0:
             description = ""
+        parts = [
+            Part("title", info.title, prefix="title: ", single_line=True),
+            Part("uploader", info.uploader, prefix="uploader: ", single_line=True),
+        ]
+        raw: dict[str, Any] = {"title": info.title, "description": info.description, "uploader": info.uploader}
+        if info.channel:
+            parts.append(Part("channel", info.channel, prefix="channel: ", single_line=True))
+            raw["channel"] = info.channel
+        parts.append(Part("description", description, prefix="description:\n"))
+        if info.chapters:
+            parts.append(
+                Part(
+                    "chapters",
+                    "",
+                    prefix="chapters:\n",
+                    items=tuple((f"[{_clock(c.start)}] ", c.title) for c in info.chapters),
+                    single_line=True,
+                )
+            )
+        if info.raw_chapters:
+            raw["chapters"] = info.raw_chapters
         env = build_envelope(
             "get_video_info",
             make_provenance(video_id, "metadata"),
-            [
-                Part("title", info.title, prefix="title: ", single_line=True),
-                Part("uploader", info.uploader, prefix="uploader: ", single_line=True),
-                Part("description", description, prefix="description:\n"),
-            ],
-            raw_upstream={"title": info.title, "description": info.description, "uploader": info.uploader},
+            parts,
+            raw_upstream=raw,
             truncated_fields=truncated,
             metadata_fields={"upload_date": info.upload_date.isoformat(), "duration": info.duration},
+            chapters=[Chapter(start=c.start, end=c.end, title=_one_line(c.title, 200)) for c in info.chapters],
+            video=VideoFacts(
+                channel=_one_line(info.channel, 200) if info.channel else None,
+                channel_id=info.channel_id,
+                view_count=info.view_count,
+                like_count=info.like_count,
+            ),
         )
         return _result(env)
 
-    @mcp.tool(description="Retrieves the available caption languages for the video." + _TOOL_NOTE)
+    def tracks_envelope(tool: str, ctx: Context[AppContext, ServerSession], url: str) -> CallToolResult:
+        video_id = _checked_id(url)
+        transcript_list = _get_transcript_list(ctx.request_context.lifespan_context, video_id)
+        raw_names: list[str] = []
+        tracks: list[Track] = []
+        for t in islice(transcript_list, MAX_TRACKS):
+            raw_names.append(str(t))
+            track = _track(t)
+            if track is not None:
+                tracks.append(track)
+        env = build_envelope(
+            tool,
+            make_provenance(video_id, "metadata"),
+            [Part("languages", "\n".join(collapse_newlines(n) for n in raw_names))],
+            raw_upstream={"languages": raw_names},
+            tracks=tracks,
+        )
+        return _result(env)
+
+    @mcp.tool(
+        title="List caption tracks",
+        annotations=READ_ONLY,
+        description=(
+            "Lists the caption tracks of a video: manual vs auto-generated, translatable, translation languages."
+            + _TOOL_NOTE
+        ),
+    )
+    def list_caption_tracks(
+        ctx: Context[AppContext, ServerSession],
+        url: str = Field(description="The URL of the YouTube video"),
+    ) -> Annotated[CallToolResult, Envelope]:
+        return tracks_envelope("list_caption_tracks", ctx, url)
+
+    @mcp.tool(
+        title="Get available languages",
+        annotations=READ_ONLY,
+        description="Alias of list_caption_tracks, kept for compatibility." + _TOOL_NOTE,
+    )
     def get_available_languages(
         ctx: Context[AppContext, ServerSession],
         url: str = Field(description="The URL of the YouTube video"),
     ) -> Annotated[CallToolResult, Envelope]:
-        video_id = _checked_id(url)
-        raw_names = [str(t) for t in _get_transcript_list(ctx.request_context.lifespan_context, video_id)]
-        names = [collapse_newlines(n) for n in raw_names]
-        env = build_envelope(
-            "get_available_languages",
-            make_provenance(video_id, "metadata"),
-            [Part("languages", "\n".join(names))],
-            raw_upstream={"languages": raw_names},
-        )
-        return _result(env)
+        return tracks_envelope("get_available_languages", ctx, url)
 
     return mcp
 
 
-__all__: Final = ["Envelope", "TimedTranscript", "Transcript", "TranscriptSnippet", "VideoInfo", "server"]
+__all__: Final = ["Envelope", "TranscriptSnippet", "VideoInfo", "server"]

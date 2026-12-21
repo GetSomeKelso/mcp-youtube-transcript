@@ -47,7 +47,9 @@ NOTICE: Final = (
     "content safe."
 )
 
-Category = Literal["INSTR", "ROLE", "TOOL", "B64", "ZW", "BIDI", "TAG", "ANSI", "CTRL", "MDIMG", "HTML", "BOUNDARY"]
+Category = Literal[
+    "INSTR", "ROLE", "TOOL", "B64", "ZW", "BIDI", "TAG", "ANSI", "CTRL", "MDIMG", "HTML", "BOUNDARY", "BUDGET"
+]
 Source = Literal["manual", "auto", "metadata", "unknown"]
 
 
@@ -81,8 +83,11 @@ class Integrity(BaseModel):
         description=(
             "SHA-256 (UTF-8, surrogatepass) of the canonical JSON (sort_keys, ensure_ascii=False, "
             "separators=(',',':')) of the UNTOUCHED upstream fields, before any cap, formatting or pagination: "
-            "get_video_info {title, description, uploader}; transcripts {title, snippets:[{text, start, duration}]} "
-            "for the whole fetched transcript; get_available_languages {languages:[...]}."
+            "get_video_info {title, description, uploader} plus `channel` only when upstream gave a non-empty string "
+            "and `chapters` only when upstream gave a non-empty list (that list as given, first 500 entries, "
+            "non-scalar values dropped); transcripts and search_transcript {title, "
+            "snippets:[{text, start, duration}]} for the whole fetched transcript; get_available_languages and "
+            "list_caption_tracks {languages:[...]}."
         )
     )
     sha256_returned: str = Field(description="SHA-256 of `content` as returned (UTF-8)")
@@ -103,6 +108,37 @@ class Segment(BaseModel):
     duration: float
 
 
+class Match(BaseModel):
+    """One `search_transcript` hit. `url` is built by the server from the validated video id."""
+
+    snippet: str = Field(description="UNTRUSTED sanitized text of the matching caption line (capped)")
+    start: float
+    url: str = Field(description="Server-built https://youtu.be/<id>?t=<seconds> deep link")
+
+
+class Track(BaseModel):
+    """One caption track. `language_code` and `translation_languages` passed the same check as `lang` inputs."""
+
+    language_code: str
+    language: str = Field(description="UNTRUSTED sanitized, single-line language name")
+    kind: Literal["manual", "auto"]
+    translatable: bool
+    translation_languages: list[str] = Field(default_factory=list, description="Validated language codes")
+
+
+class Chapter(BaseModel):
+    start: float
+    end: float
+    title: str = Field(description="UNTRUSTED sanitized, single-line chapter title")
+
+
+class VideoFacts(BaseModel):
+    channel: str | None = Field(default=None, description="UNTRUSTED sanitized, single-line channel name")
+    channel_id: str | None = Field(default=None, description="Validated ^UC[A-Za-z0-9_-]{22}$ or null")
+    view_count: int | None = None
+    like_count: int | None = None
+
+
 class Envelope(BaseModel):
     """Structured result of every tool. All text fields are UNTRUSTED third-party data."""
 
@@ -119,6 +155,10 @@ class Envelope(BaseModel):
     iocs: Iocs
     metadata: dict[str, str] = Field(default_factory=dict, description="Server-generated, trusted values")
     segments: list[Segment] | None = Field(default=None, description="Exact timings; get_timed_transcript only")
+    matches: list[Match] | None = Field(default=None, description="search_transcript only")
+    tracks: list[Track] | None = Field(default=None, description="list_caption_tracks / get_available_languages only")
+    chapters: list[Chapter] | None = Field(default=None, description="get_video_info only")
+    video: VideoFacts | None = Field(default=None, description="get_video_info only")
     content: str = Field(description="UNTRUSTED text; sanitized")
 
 
@@ -355,7 +395,8 @@ _SCAN_PATTERNS: Final[list[tuple[str, re.Pattern[str]]]] = [
         ),
         (
             "TOOL",
-            r"\b(?:get_transcript|get_timed_transcript|get_video_info|get_available_languages|write_file|read_file"
+            r"\b(?:get_transcript|get_timed_transcript|get_video_info|get_available_languages|search_transcript"
+            r"|list_caption_tracks|write_file|read_file"
             r"|execute_command|run_command|bash_tool)\b",
         ),
         ("TOOL", r"\b(?:invoke|call|execute|use|run)\s+(?:the\s+)?[a-z]+(?:_[a-z0-9]+)+\b"),
@@ -560,6 +601,11 @@ def build_envelope(
     truncated_fields: dict[str, int] | None = None,
     metadata_fields: dict[str, str] | None = None,
     segments: list[Segment] | None = None,
+    matches: list[Match] | None = None,
+    tracks: list[Track] | None = None,
+    chapters: list[Chapter] | None = None,
+    video: VideoFacts | None = None,
+    notices: Sequence[str] = (),
 ) -> Envelope:
     """Sanitize every unit independently, join them (`\\n`), scan the assembled content, wrap with provenance."""
     units: list[tuple[str, str, str]] = []  # (field, prefix, text)
@@ -574,7 +620,10 @@ def build_envelope(
                 units.append((part.field, prefix, collapse_newlines(item_text) if part.single_line else item_text))
 
     clean_pieces: list[str] = []
-    warnings: list[ContentWarning] = []
+    # Server-generated (trusted) notices, e.g. "search exceeded time budget"; never derived from upstream text.
+    warnings: list[ContentWarning] = [
+        ContentWarning(category="BUDGET", offset=None, excerpt=n[:80], field="server") for n in notices
+    ]
     iocs = Iocs()
     starts: list[int] = []  # content offset where each unit's text begins
     length = 0
@@ -639,6 +688,10 @@ def build_envelope(
         iocs=iocs,
         metadata=dict(metadata_fields or {}),
         segments=segments,
+        matches=matches,
+        tracks=tracks,
+        chapters=chapters,
+        video=video,
         content=content,
     )
 

@@ -142,7 +142,7 @@ async def test_output_schema_is_the_envelope(tool: str) -> None:
 async def test_tool_descriptions_and_instructions_state_untrusted() -> None:
     mcp = server()
     tools = await mcp.list_tools()
-    assert {t.name for t in tools} == set(ALL_TOOLS)
+    assert {t.name for t in tools} == set(ALL_TOOLS) | {"search_transcript", "list_caption_tracks"}
     for t in tools:
         assert t.description and "UNTRUSTED" in t.description, t.name
         assert "tripwire" in t.description, t.name
