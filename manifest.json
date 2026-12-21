@@ -3,7 +3,7 @@
   "manifest_version": "0.4",
   "name": "mcp-youtube-transcript",
   "display_name": "YouTube Transcript MCP Server (hardened)",
-  "version": "0.8.5",
+  "version": "0.9.0",
   "description": "Hardened fork of jkawamoto/mcp-youtube-transcript (MIT): read-only YouTube transcript tools with untrusted-content envelopes, pinned dependencies and no TLS-verification bypass.",
   "author": {
     "name": "GetSomeKelso",
